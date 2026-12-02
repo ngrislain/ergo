@@ -80,8 +80,10 @@ also provides the verified complete tarball and checksum.
 
 In v0.5.26, `--login` opens browser sign-in, asks the human to approve
 the MCP server, receives the token over a one-time loopback POST and saves it in
-a private origin-specific file. Normal hosted startup does the same for missing
-or HTTP-401-rejected credentials. These changes require a matching v0.5.26 client
+a private origin-specific file. The hosted bridge does the same for missing
+or HTTP-401-rejected credentials when a tool first needs the workspace.
+Connecting and listing tools do not create workspace files in the current bridge.
+Browser approval requires a matching v0.5.26-or-newer client
 and deployed browser UI; the older v0.5.25 bundle cannot pick up tokens this way.
 Manual token generation/download remains at `/login#connect`.
 Configure an explicit private token file if preferred:

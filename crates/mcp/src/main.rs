@@ -478,17 +478,6 @@ fn main() -> Result<()> {
         .worker_threads(2)
         .enable_all()
         .build()?;
-    ensure!(
-        web.join("mcp-pkg/ergo_client.js").exists(),
-        "Build the minimal WASM client first: cargo xtask build-web"
-    );
-    let lock = OpenOptions::new()
-        .create(true)
-        .read(true)
-        .write(true)
-        .truncate(false)
-        .open(path.with_extension("mcp.lock"))?;
-    fs2::FileExt::try_lock_exclusive(&lock).context("Working copy is already open")?;
     // The mode is public server configuration, so the handshake can describe
     // it before credentials exist.
     let world = if local {
@@ -505,11 +494,9 @@ fn main() -> Result<()> {
             .context("Timed out reading the Ergo server configuration")??
     };
     let shared_mode = world.is_some();
-    // Sign-in, shared-world loading, library mirroring and the WASM client
-    // start in the background: hosts give the handshake a short deadline,
-    // while browser approval can take minutes.
-    let (started, startup) = mpsc::channel();
-    let options = Options {
+    // Hosts can discover the bridge without opening a working copy or
+    // starting browser approval. Workspace tools open the working copy on demand.
+    let mut startup = Startup::Dormant(Box::new(Options {
         path: path.clone(),
         measurements,
         web,
@@ -519,12 +506,7 @@ fn main() -> Result<()> {
         publish_url,
         publish_token_file,
         world,
-    };
-    let handle = runtime.handle().clone();
-    std::thread::spawn(move || {
-        let _ = started.send(start(&handle, options).map_err(|e| format!("{e:#}")));
-    });
-    let mut startup = Startup::Pending(startup);
+    }));
     let input = io::stdin();
     let mut input = input.lock();
     let mut output = io::stdout().lock();
@@ -595,7 +577,7 @@ fn main() -> Result<()> {
                         }
                         let Ready {
                             publisher, bridge, ..
-                        } = startup.wait().map_err(anyhow::Error::msg)?;
+                        } = startup.wait(runtime.handle()).map_err(anyhow::Error::msg)?;
                         if name == "open_shared_construction" {
                             let publisher = publisher
                                 .as_ref()
@@ -882,7 +864,6 @@ fn main() -> Result<()> {
         drop(ready.browser);
         let _ = runtime.block_on(ready.server);
     }
-    drop(lock);
     Ok(())
 }
 
@@ -907,9 +888,11 @@ struct Ready {
     server: tokio::task::JoinHandle<()>,
     browser: Browser,
     _profile: tempfile::TempDir,
+    _lock: fs::File,
 }
 
 enum Startup {
+    Dormant(Box<Options>),
     Pending(mpsc::Receiver<std::result::Result<Ready, String>>),
     Ready(Box<Ready>),
     Failed(String),
@@ -923,7 +906,18 @@ const SIGN_IN_WAIT: Duration = Duration::from_secs(10);
 const STARTUP_WAIT: Duration = Duration::from_secs(120);
 
 impl Startup {
-    fn wait(&mut self) -> std::result::Result<&Ready, String> {
+    fn wait(&mut self, runtime: &tokio::runtime::Handle) -> std::result::Result<&Ready, String> {
+        if matches!(self, Startup::Dormant(_)) {
+            let (started, receiver) = mpsc::channel();
+            let Startup::Dormant(options) = std::mem::replace(self, Startup::Pending(receiver))
+            else {
+                unreachable!()
+            };
+            let handle = runtime.clone();
+            std::thread::spawn(move || {
+                let _ = started.send(start(&handle, *options).map_err(|e| format!("{e:#}")));
+            });
+        }
         if let Startup::Pending(receiver) = self {
             let begun = std::time::Instant::now();
             let outcome = loop {
@@ -955,7 +949,7 @@ impl Startup {
             Startup::Failed(error) => Err(format!(
                 "Ergo MCP startup failed: {error}. Reconnect the MCP server to retry."
             )),
-            Startup::Pending(_) => unreachable!(),
+            Startup::Dormant(_) | Startup::Pending(_) => unreachable!(),
         }
     }
 }
@@ -972,6 +966,17 @@ fn start(runtime: &tokio::runtime::Handle, options: Options) -> Result<Ready> {
         publish_token_file,
         world,
     } = options;
+    ensure!(
+        web.join("mcp-pkg/ergo_client.js").exists(),
+        "Build the minimal WASM client first: cargo xtask build-web"
+    );
+    let lock = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(path.with_extension("mcp.lock"))?;
+    fs2::FileExt::try_lock_exclusive(&lock).context("Working copy is already open")?;
     let publisher = if local {
         None
     } else {
@@ -1179,5 +1184,6 @@ fn start(runtime: &tokio::runtime::Handle, options: Options) -> Result<Ready> {
         server,
         browser,
         _profile: profile,
+        _lock: lock,
     })
 }

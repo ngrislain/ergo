@@ -83,6 +83,16 @@ with tempfile.TemporaryDirectory(prefix='ergo-login-') as temporary:
                     command += ['--login'] if case == 'login' else ['--attach','--workspace',str(directory/(case+'.json'))]
                     process = subprocess.Popen(command, cwd=directory, env=env, stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=log,text=True)
                     try:
+                        if case != 'login':
+                            # Discovery must neither open sign-in nor lock the workspace.
+                            process.stdin.write(json.dumps({'jsonrpc':'2.0','id':1,'method':'initialize','params':{}})+'\n')
+                            process.stdin.flush()
+                            assert select.select([process.stdout],[],[],5)[0], 'Handshake waited for sign-in'
+                            assert json.loads(process.stdout.readline())['id'] == 1
+                            assert not captured.exists()
+                            assert not (directory/(case+'.mcp.lock')).exists()
+                            process.stdin.write(json.dumps({'jsonrpc':'2.0','id':2,'method':'tools/call','params':{'name':'get_edit_allowance','arguments':{}}})+'\n')
+                            process.stdin.flush()
                         for _ in range(100):
                             if captured.exists() and captured.read_text(): break
                             assert process.poll() is None, 'MCP exited before opening sign-in'
@@ -92,16 +102,7 @@ with tempfile.TemporaryDirectory(prefix='ergo-login-') as temporary:
                         parsed = urllib.parse.urlparse(login_url)
                         assert parsed.path == '/login' and parsed.fragment == 'connect'
                         assert 'token' not in urllib.parse.parse_qs(parsed.query)
-                        if case != 'login':
-                            # Hosts give the handshake a short deadline; it must
-                            # not wait for the human approval.
-                            process.stdin.write(json.dumps({'jsonrpc':'2.0','id':1,'method':'initialize','params':{}})+'\n')
-                            process.stdin.flush()
-                            assert select.select([process.stdout],[],[],5)[0], 'Handshake waited for sign-in'
-                            assert json.loads(process.stdout.readline())['id'] == 1
                         if case == 'missing':
-                            process.stdin.write(json.dumps({'jsonrpc':'2.0','id':2,'method':'tools/call','params':{'name':'get_edit_allowance','arguments':{}}})+'\n')
-                            process.stdin.flush()
                             pending = json.loads(process.stdout.readline())['result']
                             assert pending['isError'] and login_url in pending['content'][0]['text'], pending
                         page.goto(login_url)
@@ -122,6 +123,11 @@ with tempfile.TemporaryDirectory(prefix='ergo-login-') as temporary:
                             stdout, _ = process.communicate(timeout=10)
                             assert process.returncode == 0 and stdout == ''
                         else:
+                            if case != 'missing':
+                                ready = json.loads(process.stdout.readline())
+                                assert ready['id'] == 2, ready
+                                if ready['result']['isError']:
+                                    assert login_url in ready['result']['content'][0]['text'], ready
                             process.stdin.write(json.dumps({'jsonrpc':'2.0','id':3,'method':'tools/call','params':{'name':'get_edit_allowance','arguments':{}}})+'\n')
                             process.stdin.flush()
                             ready = json.loads(process.stdout.readline())
@@ -131,7 +137,7 @@ with tempfile.TemporaryDirectory(prefix='ergo-login-') as temporary:
                     finally:
                         if process.poll() is None: process.terminate(); process.wait(timeout=10)
                 # Restart without a token setting: the origin-specific saved
-                # credential must be reused, not prompt on every connection.
+                # credential must be reused when the workspace starts.
                 captured.unlink(missing_ok=True)
                 process = subprocess.Popen(command,cwd=directory,env=env,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=log,text=True)
                 try:
@@ -139,6 +145,11 @@ with tempfile.TemporaryDirectory(prefix='ergo-login-') as temporary:
                     process.stdin.flush()
                     assert select.select([process.stdout],[],[],10)[0], 'Cached sign-in did not initialize'
                     assert json.loads(process.stdout.readline())['id']==1
+                    process.stdin.write(json.dumps({'jsonrpc':'2.0','id':2,'method':'tools/call','params':{'name':'get_edit_allowance','arguments':{}}})+'\n')
+                    process.stdin.flush()
+                    assert select.select([process.stdout],[],[],30)[0], 'Cached sign-in did not start'
+                    ready = json.loads(process.stdout.readline())
+                    assert ready['id'] == 2 and ready['result']['isError'] is False, ready
                     assert not captured.exists(), 'A saved credential should not reopen sign-in'
                     process.stdin.close(); process.wait(timeout=10)
                 finally:

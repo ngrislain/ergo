@@ -50,7 +50,12 @@ def main():
                                             "capabilities": {}, "clientInfo": {"name": "ergo-smoke", "version": "1"}})
             assert initialized["capabilities"]["tools"]["listChanged"] is False
             names = {tool["name"] for tool in rpc("tools/list")["tools"]}
+            assert rpc("ping") == {}
+            assert call("place_brick")["isError"] is True
+            lock = workspace.with_suffix(".mcp.lock")
+            assert not lock.exists() and not workspace.exists()
             empty_review=call('get_build_feedback')['structuredContent']
+            assert lock.is_file() and not workspace.exists()
             assert empty_review['observations']['piece_count']==0
             assert empty_review['suggestions'][0]['kind']=='next_step'
             techniques=call('get_building_techniques',query='Swiss chalet')['structuredContent']['techniques']

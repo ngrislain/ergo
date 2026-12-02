@@ -94,16 +94,6 @@ def main():
                                    stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
         assert process.stdin is not None and process.stdout is not None and process.stderr is not None
         try:
-            assert select.select([process.stderr],[],[],30)[0], 'No packaged runtime attachment URL'
-            diagnostic = process.stderr.readline()
-            found = re.search(r'http://127\.0\.0\.1:\d+/mcp\.html',diagnostic)
-            assert found, diagnostic
-            base = found[0].removesuffix('/mcp.html')
-            for path in ['/mcp.html','/mcp-pkg/ergo_client.js','/mcp-pkg/ergo_client_bg.wasm']:
-                with urllib.request.urlopen(base+path,timeout=10) as response:
-                    assert response.status == 200
-                    if path.endswith('.wasm'):
-                        assert response.read(4) == b'\0asm'
             for sequence,method in enumerate(['initialize','tools/list','ping'],1):
                 process.stdin.write(json.dumps({'jsonrpc':'2.0','id':sequence,'method':method,'params':{}})+'\n')
                 process.stdin.flush()
@@ -114,6 +104,29 @@ def main():
                     assert reply['result']['serverInfo']['version'] == manifest['version'], 'Native and npm versions differ'
                 elif method == 'tools/list':
                     assert 'publish_construction' in {tool['name'] for tool in reply['result']['tools']}
+            assert not list(workspace_dir.iterdir()), 'Discovery created workspace files'
+            assert not select.select([process.stderr],[],[],0)[0], 'Discovery started the WASM client'
+
+            # This tool starts the bridge but returns a local-mode error without
+            # requiring a browser to attach and process a job.
+            process.stdin.write(json.dumps({'jsonrpc':'2.0','id':4,'method':'tools/call',
+                                            'params':{'name':'get_user_position','arguments':{}}})+'\n')
+            process.stdin.flush()
+            assert select.select([process.stderr],[],[],30)[0], 'No packaged runtime attachment URL'
+            diagnostic = process.stderr.readline()
+            found = re.search(r'http://127\.0\.0\.1:\d+/mcp\.html',diagnostic)
+            assert found, diagnostic
+            base = found[0].removesuffix('/mcp.html')
+            for path in ['/mcp.html','/mcp-pkg/ergo_client.js','/mcp-pkg/ergo_client_bg.wasm']:
+                with urllib.request.urlopen(base+path,timeout=10) as response:
+                    assert response.status == 200
+                    if path.endswith('.wasm'):
+                        assert response.read(4) == b'\0asm'
+            assert select.select([process.stdout],[],[],10)[0], 'Packaged MCP tool did not respond'
+            reply = json.loads(process.stdout.readline())
+            assert reply['id'] == 4 and reply['result']['isError'], reply
+            assert 'Publishing is not configured' in reply['result']['content'][0]['text'], reply
+            assert (workspace_dir/'construction.ergo.mcp.lock').is_file()
         finally:
             process.stdin.close()
             process.wait(timeout=15)

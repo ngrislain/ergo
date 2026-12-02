@@ -140,7 +140,9 @@ extension's registration.
 
 The default workspace is `construction.ergo.json` in the client's working
 directory. Use separate writable folders/cache paths for concurrent MCP instances;
-the bridge deliberately locks each working copy. Plugin installation does not
+the bridge locks each working copy on the first tool call that needs it.
+Connecting, listing tools and searching for LEGO models do not create workspace
+files or open a browser. Plugin installation does not
 authorize edits. The remote server still checks identity, permissions, pacing and
 physical acceptance. Inspect confirmed `shared_commit` receipts, not local JSON,
 to establish publication.
