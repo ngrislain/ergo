@@ -57,6 +57,7 @@ designs live in `todo/` and are indexed by [TODO.md](../TODO.md).
 
 ## Maintain and deploy
 
+- [Script entry points](../scripts/README.md)
 - [Operations](operations.md)
 - [Accepted-region cache warm-up](loading-and-cache.md#operator-warm-up)
 - [Scaleway deployment](scaleway-deployment.md)

@@ -82,15 +82,22 @@ test("one package-source setting switches GitHub downloads to npm", () => {
 test("plugin onboarding uses native installers without a manual checkout", async () => {
   const html = await text("index.html");
   const guide = await text("llms.txt");
-  const release = JSON.parse(
-    await readFile(resolve(import.meta.dirname, "../../plugins/opencode-ergo/package.json"), "utf8"),
-  ).version;
+  const json = html.match(/<code id="plugin-opencode">([\s\S]*?)<\/code>/)?.[1];
+  assert.ok(json, "OpenCode plugin configuration must be readable without JavaScript");
+  const configuration = JSON.parse(json);
+  assert.equal(configuration.$schema, "https://opencode.ai/config.json");
+  // Public installation snippets keep their verified npm pin until the next
+  // release is actually published. They need not match the source checkout.
+  const release = configuration.plugins?.[0]?.match(/^@ngrislain\/opencode-ergo@(\d+\.\d+\.\d+)$/)?.[1];
+  assert.ok(release, "OpenCode onboarding must pin a stable release");
+  assert.deepEqual(configuration.plugins, [`@ngrislain/opencode-ergo@${release}`]);
   assert.match(html, /id="tab-plugin"[^>]*aria-selected="true"/);
   assert.match(html, /id="panel-plugin"[^>]*aria-labelledby="tab-plugin"/);
   assert.match(html, /id="panel-mcp"[^>]*hidden/);
   assert.match(html, /id="panel-api"[^>]*hidden/);
   for (const content of [html, guide]) {
     assert.doesNotMatch(content, /git clone|not yet published|ERGO_PLUGIN_VERSION/);
+    assert.ok(content.includes(`@ngrislain/opencode-ergo@${release}`));
     assert.ok(content.includes(`npx @ngrislain/ergo-mcp@${release} --login --publish-url https://ergosandbox.com`));
     assert.match(content, /claude plugin marketplace add ngrislain\/ergo/);
     assert.match(content, /claude plugin install ergo@ergo/);
@@ -106,11 +113,6 @@ test("plugin onboarding uses native installers without a manual checkout", async
     assert.match(content, /view_url/);
     assert.doesNotMatch(content, /\.\/plugins\/opencode-ergo|pi install \.\/plugins\/ergo-pi/);
   }
-  const json = html.match(/<code id="plugin-opencode">([\s\S]*?)<\/code>/)?.[1];
-  assert.ok(json, "OpenCode plugin configuration must be readable without JavaScript");
-  const configuration = JSON.parse(json);
-  assert.equal(configuration.$schema, "https://opencode.ai/config.json");
-  assert.deepEqual(configuration.plugins, [`@ngrislain/opencode-ergo@${release}`]);
   for (const client of ["claude", "openai", "opencode", "pi"]) {
     assert.match(html, new RegExp(`data-plugin-client="${client}"`));
   }

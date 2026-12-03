@@ -307,7 +307,7 @@ content-addressed, immutable `/api/part-objects/{mesh_hash}`.
 The library document can be reused offline after reload. World geometry still
 requires its normal authorized revision check. Quota/private-mode failures are
 best-effort cache misses, not a promise of browser-owned persistent storage. The
-native MCP keeps an equivalent verified mirror in its `.ergo-assets` directory;
+native MCP keeps an equivalent verified mirror in its user-level asset cache;
 see [distribution](part-library.md#distribution).
 
 Public floor colour fields have their own versioned, seven-day local cache;
@@ -327,8 +327,8 @@ eviction can still prevent persistence even below the configured logical ceiling
 A model has several independent caches; none make its first cold load free:
 
 - The basic source meshes/constructs are proactively stored in IndexedDB; native
-  MCP packages embed the pack and keep resolved assets in `.ergo-assets` beside
-  the workspace (or `ERGO_MCP_ASSET_DIR`).
+  MCP keeps resolved assets in the [user-level asset cache](local-construction-mcp.md#user-storage-and-migration)
+  (or `ERGO_MCP_ASSET_DIR`).
 - Completed browser region/index packets are content-addressed on local disk.
   Authorization and accepted-revision checks still run before reuse. Different
   revisions/coverage/budgets can require a new packet; a cold packet still requires

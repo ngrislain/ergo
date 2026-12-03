@@ -15,7 +15,7 @@ Version 0.5.26 opens human browser approval and privately saves/picks up a
 delegated token automatically; see [browser delegation](access-and-onboarding.md).
 This requires the matching client and browser deployment; v0.5.25 does not
 gain the behavior retroactively. Manual generation/download remains supported.
-Configure an absolute cache path and optionally an explicit private token path.
+Optionally configure an absolute working-copy path or an explicit private token path.
 Consumers need Node 20+ and a local
 Chrome/Chromium execution host, not Rust. `--headless` uses isolated Chrome;
 `--attach` prints a local capability URL for manual attachment on first use.
@@ -48,7 +48,7 @@ earlier answer the handshake only after sign-in, so with those versions run
   "mcp":{
     "servers":{"ergo":{
       "type":"local",
-      "command":["ergo-mcp","--workspace","/absolute/path/sandbox.cache.json","--headless"],
+      "command":["ergo-mcp","--headless"],
       "environment":{
         "ERGO_PUBLISH_URL":"https://ergosandbox.com"
       },
@@ -58,8 +58,8 @@ earlier answer the handshake only after sign-in, so with those versions run
 }
 ```
 
-The `plugins/opencode-ergo` server plugin registers this same server (without the
-explicit `--workspace` path) and the `ergo-build` skill in one entry; see
+The `plugins/opencode-ergo` server plugin registers this same server and the
+`ergo-build` skill in one entry; see
 [MCP plugins](mcp-plugins.md#opencode).
 
 Google sign-in stays in the human's browser. Tokens delegate the signed-in actor,
@@ -68,6 +68,36 @@ Installable source plugin packages for Claude Code, ChatGPT/Codex desktop,
 OpenCode and Pi are documented in
 [MCP plugins](mcp-plugins.md); the underlying transport remains standard stdio MCP.
 The dedicated [official Inspector page](mcp-inspector.md) remains unlinked.
+
+### User storage and migration
+
+- **Working copy, lock, shared binding and exports:** `${XDG_STATE_HOME:-$HOME/.local/state}/ergo/mcp/workspaces/<project-key>/`.
+  The key is the SHA-256 of the canonical launch directory. OpenCode uses the
+  workspace directory by default; keep that launch directory stable to reuse
+  the working copy. A fixed MCP `cwd` causes those sessions to share one working
+  copy. Use `--workspace /absolute/path/custom.json` to override the working copy
+  and its companion files.
+- **Part library and mesh cache:** `${XDG_CACHE_HOME:-$HOME/.cache}/ergo/mcp/assets/<origin-key>/`.
+  All projects using the same origin share its verified mirror. Different origins
+  are isolated so an offline bridge cannot pick up another origin's library.
+  `ERGO_MCP_ASSET_DIR` overrides the entire cache path; use a distinct override
+  for each origin. Only absolute XDG paths are used.
+
+Neither default directory is created during MCP discovery. Run
+`ergo-mcp --print-workspace-path` from the directory where the client launches
+the bridge to see the exact destination without creating it.
+
+**Upgrading from project-local defaults:** If you want to keep an existing
+working copy, stop all bridges using it before first use of the new default.
+Run `ergo-mcp --print-workspace-path` from the old working directory, create the
+printed path's parent, and move `construction.ergo.json` and
+`construction.ergo.shared.json` (if present) there together. Preserve
+`construction.ergo.export.ergo.json` separately or move it alongside them.
+Do not overwrite a populated destination; keep both copies and use `--workspace`
+to open the old one until you decide which to keep. Do not copy the old lock.
+The old `.ergo-assets` mirror contains only regenerable data: after confirming
+the new bridge works online, the stopped bridge's old mirror and lock can be
+removed. Paths already passed through `--workspace` need no working-copy migration.
 
 ## Position and current state
 
@@ -137,10 +167,11 @@ The dedicated [official Inspector page](mcp-inspector.md) remains unlinked.
     piece; `list=bricklink` searches the separate BrickLink items without
     official geometry. Each piece states its mass source.
 - The MCP installs the verified [part library](part-library.md#distribution) from
-  its origin and keeps an offline mirror in `.ergo-assets` (or
-  `ERGO_MCP_ASSET_DIR`), including fetched mesh objects. The origin is
-  `--publish-url`, else `ERGO_API_URL`, else `https://ergosandbox.com`. After the
-  first successful run it starts offline from the mirror.
+  its origin and keeps an offline mirror in the [user asset cache](#user-storage-and-migration),
+  including fetched mesh objects. The origin is the configured publishing
+  origin when publishing is active, otherwise `ERGO_API_URL` or
+  `https://ergosandbox.com`. If the library endpoint is unavailable, the bridge
+  can reuse the verified mirror; shared-world operations still require the server.
 
 Gravity reports include `unstable_pieces` with exact IDs/parts, initial/current
 positions, displacement/rotation peaks and nearby piece IDs. Use those IDs for

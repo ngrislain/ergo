@@ -117,6 +117,8 @@ buttons wrap, so missing WebGL does not create horizontal scrolling on narrow sc
 
 Build tests check the static routes, legal navigation, MCP origin/token-file
 configuration, distribution boundaries, and current documentation semantics.
+The plugin onboarding examples in the HTML and `llms.txt` must agree on one
+published release pin, which may lag the source version until npm verification.
 Browser checks cover real WebGL mouse/scroll controls, tabs, clipboard, 320/390-pixel layouts,
 time-independent point lighting, shadow draw passes, reduced motion, WebGL-unavailable fallback,
 and readable no-JavaScript content.

@@ -1,5 +1,25 @@
 # Changelog
 
+## [Unreleased]
+
+## [v0.6.0] — 2026-12-03
+
+### Changed
+
+- Keep each MCP working copy and lock in user state, and share the user asset
+  cache across projects using the same origin. MCP discovery does not create
+  files or open a browser. Use `ergo-mcp --print-workspace-path` and the
+  [migration guide](docs/local-construction-mcp.md#user-storage-and-migration)
+  to keep older project-local working copies; `--workspace` still overrides the
+  default.
+- Launch Claude Code's packaged MCP bridge with the runtime resolved from the
+  plugin cache.
+
+### Removed
+
+- Remove superseded one-off model demos and point users to the
+  [supported script entry points](scripts/README.md).
+
 ## v0.5.42 — 2026-11-23
 
 - Log request IDs and stage timings for shared construction edits, including
@@ -623,3 +643,6 @@ Shared-world browser views are read-only spatial regions; edits use MCP/REST.
 Billing-provider automation, exact global nearest-neighbor search, and optical
 material simulation remain future work. Live cloud deployment is separate from
 the repository's mocked infrastructure and isolated application checks.
+
+[Unreleased]: https://github.com/ngrislain/ergo/compare/v0.6.0...HEAD
+[v0.6.0]: https://github.com/ngrislain/ergo/compare/v0.5.42...v0.6.0
