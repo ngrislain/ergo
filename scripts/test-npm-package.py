@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Install a real npm tarball offline and test it outside the source checkout."""
 import argparse
+import hashlib
 import json
 import os
 import pathlib
@@ -29,8 +30,7 @@ def main():
     assert not manifest.get('dependencies') and not manifest.get('scripts'), 'Consumer installs must not build/download native code'
     environment = {key:value for key,value in os.environ.items()
                    if not key.startswith(('ERGO_', 'GOOGLE_', 'S3_', 'NPM_CONFIG_'))}
-    import library_fixture, tempfile as _tempfile
-    library_fixture.offline_mcp(environment, pathlib.Path(_tempfile.mkdtemp(prefix='ergo-library-')))
+    import library_fixture
     with tempfile.TemporaryDirectory(prefix='ergo-npm-install-') as temporary:
         directory = pathlib.Path(temporary)
         config = directory / 'empty.npmrc'
@@ -38,7 +38,9 @@ def main():
         global_config = directory / 'global.npmrc'
         global_config.write_text('')
         environment.update(NPM_CONFIG_USERCONFIG=str(config), NPM_CONFIG_GLOBALCONFIG=str(global_config),
-                           NPM_CONFIG_REGISTRY='https://registry.npmjs.org/')
+                           NPM_CONFIG_REGISTRY='https://registry.npmjs.org/',
+                           XDG_STATE_HOME=str(directory/'state'), XDG_CACHE_HOME=str(directory/'cache'),
+                           ERGO_API_URL=library_fixture.OFFLINE_ORIGIN)
         packed = json.loads(subprocess.check_output(
             ['npm', 'pack', str(package), '--json', '--pack-destination', str(directory)],
             cwd=directory, env=environment, text=True))[0]
@@ -89,7 +91,18 @@ def main():
                 login.terminate()
                 stdout,_=login.communicate(timeout=15)
                 assert stdout == '', 'Browser-login diagnostics must stay off MCP stdout'
-        process = subprocess.Popen([str(executable),'--workspace',str(workspace_dir/'construction.ergo.json'),'--attach','--local'],
+        def working_copy(project):
+            return pathlib.Path(subprocess.check_output([str(executable),'--print-workspace-path'],
+                                                        cwd=project,env=environment,text=True).strip())
+
+        workspace = working_copy(workspace_dir)
+        project_key = hashlib.sha256(os.fsencode(workspace_dir.resolve())).hexdigest()
+        assert workspace == directory/'state/ergo/mcp/workspaces'/project_key/'construction.ergo.json'
+        other_project = directory/'another project'
+        other_project.mkdir()
+        assert working_copy(other_project) != workspace
+        assert not (directory/'state').exists(), 'Printing paths created user state'
+        process = subprocess.Popen([str(executable),'--attach','--local'],
                                    cwd=workspace_dir,env=environment,stdin=subprocess.PIPE,
                                    stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
         assert process.stdin is not None and process.stdout is not None and process.stderr is not None
@@ -105,7 +118,12 @@ def main():
                 elif method == 'tools/list':
                     assert 'publish_construction' in {tool['name'] for tool in reply['result']['tools']}
             assert not list(workspace_dir.iterdir()), 'Discovery created workspace files'
+            assert not (directory/'state').exists() and not (directory/'cache').exists()
             assert not select.select([process.stderr],[],[],0)[0], 'Discovery started the WASM client'
+
+            # Seed the origin-scoped user cache to test offline startup.
+            origin_key = hashlib.sha256(library_fixture.OFFLINE_ORIGIN.encode()).hexdigest()
+            library_fixture.seed(directory/'cache/ergo/mcp/assets'/origin_key)
 
             # This tool starts the bridge but returns a local-mode error without
             # requiring a browser to attach and process a job.
@@ -126,7 +144,8 @@ def main():
             reply = json.loads(process.stdout.readline())
             assert reply['id'] == 4 and reply['result']['isError'], reply
             assert 'Publishing is not configured' in reply['result']['content'][0]['text'], reply
-            assert (workspace_dir/'construction.ergo.mcp.lock').is_file()
+            assert workspace.with_suffix('.mcp.lock').is_file()
+            assert not list(workspace_dir.iterdir()), 'First use wrote into the project directory'
         finally:
             process.stdin.close()
             process.wait(timeout=15)

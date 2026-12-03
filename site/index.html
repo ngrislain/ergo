@@ -347,9 +347,10 @@ claude plugin install ergo@ergo</code></pre>
                     clients need <code>ergo-mcp --help</code> to work on PATH.
                     If connection times out during sign-in, run the optional
                     sign-in command above, then reconnect
-                    the agent’s Ergo MCP server. Use a separate writable working
-                    folder for each concurrent agent; the default cache is
-                    <code>construction.ergo.json</code>.
+                     the agent’s Ergo MCP server. Working copies live in user
+                     state, separate for each launch directory. Use separate launch
+                     directories or explicit <code>--workspace</code> paths for
+                     concurrent agents.
                   </p>
                 </details>
                 <a class="code-doc-link" href="https://github.com/ngrislain/ergo/blob/main/docs/mcp-plugins.md">Full plugin guide &amp; installation details</a>

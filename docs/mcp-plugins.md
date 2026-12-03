@@ -138,9 +138,11 @@ extension's registration.
 
 ## State and permissions
 
-The default workspace is `construction.ergo.json` in the client's working
-directory. Use separate writable folders/cache paths for concurrent MCP instances;
+The bridge defaults to a separate working copy in user state for each canonical
+launch directory, plus a user asset cache shared across projects. Use separate
+launch directories or explicit `--workspace` paths for concurrent MCP instances;
 the bridge locks each working copy on the first tool call that needs it.
+See [storage paths and migration](local-construction-mcp.md#user-storage-and-migration).
 Connecting, listing tools and searching for LEGO models do not create workspace
 files or open a browser. Plugin installation does not
 authorize edits. The remote server still checks identity, permissions, pacing and

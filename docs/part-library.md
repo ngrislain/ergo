@@ -142,8 +142,8 @@ ergo-server parts-publish LIBRARY.json OBJECTS.cbor.gz  # publish a prepared, ve
 - **Browser:** the viewer installs the library from the IndexedDB cache or the
   network before loading any construction. See
   [loading and caching](loading-and-cache.md#part-library-document).
-- **MCP:** mirrors the origin's library and objects into `.ergo-assets`, and keeps
-  working offline from that verified mirror.
+- **MCP:** keeps a [user-level mirror per origin](local-construction-mcp.md#user-storage-and-migration)
+  of the library and objects, shared by projects and reusable offline.
 - **Static site:** the landing preview installs the reviewed tier shipped with
   its engine build.
 

@@ -1,6 +1,7 @@
 //! Thin stdio/REST bridge. Rendering and all time-integrated simulations execute
 //! in the dedicated local browser WASM client, never in this process.
 mod models;
+mod paths;
 mod publish;
 mod shared;
 use anyhow::{Context, Result, ensure};
@@ -346,6 +347,10 @@ mod normalization_tests {
     use super::*;
     #[test]
     fn reopening_catalogue_specialties_preserves_nominal_bodies_not_visual_studs() {
+        ergo_world::part_library::install_json(include_bytes!(
+            "../../world/tests/fixtures/part-library.json"
+        ))
+        .unwrap();
         // Synthetic meshes isolate cache normalization; no source geometry or
         // physical acceptance is claimed by this fixture.
         for part in ["60594", "3901", "3829c01"] {
@@ -428,7 +433,8 @@ fn launch(url: &str, headless: bool, attach: bool, profile: &FsPath) -> Result<B
 
 fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
-    let mut path = PathBuf::from("construction.ergo.json");
+    let mut path = None;
+    let mut print_workspace_path = false;
     let mut measurements = ConnectionMeasurements::default();
     let mut headless = false;
     let mut attach = false;
@@ -441,7 +447,8 @@ fn main() -> Result<()> {
         .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../web"));
     while let Some(arg) = args.next() {
         match arg.as_str() {
-            "--workspace" => path = args.next().context("Missing workspace path")?.into(),
+            "--workspace" => path = Some(args.next().context("Missing workspace path")?.into()),
+            "--print-workspace-path" => print_workspace_path = true,
             "--measurements" => {
                 measurements = serde_json::from_slice(&fs::read(
                     args.next().context("Missing measurements path")?,
@@ -460,12 +467,20 @@ fn main() -> Result<()> {
             "--web-dir" => web = args.next().context("Missing web directory")?.into(),
             "--help" => {
                 eprintln!(
-                    "ergo-mcp --workspace path.json [--measurements file.json] [--attach | --headless] [--web-dir web] [--publish-url HTTPS_ORIGIN] [--publish-token-file FILE] [--local]\nergo-mcp --login --publish-url HTTPS_ORIGIN [--publish-token-file FILE]\nMissing or rejected credentials open browser sign-in and securely save the approved token. --login completes that setup and exits; --local disables publishing and login. Heavy work runs in the minimal local WASM client; publication uses the authenticated REST API. Build the client with cargo xtask build-web."
+                    "ergo-mcp [--workspace path.json] [--measurements file.json] [--attach | --headless] [--web-dir web] [--publish-url HTTPS_ORIGIN] [--publish-token-file FILE] [--local]\nergo-mcp --print-workspace-path [--workspace path.json]\nergo-mcp --login --publish-url HTTPS_ORIGIN [--publish-token-file FILE]\nBy default the working copy is stored in user state, separately for each launch directory. --print-workspace-path prints its path without creating it.\nMissing or rejected credentials open browser sign-in and securely save the approved token. --login completes that setup and exits; --local disables publishing and login. Heavy work runs in the minimal local WASM client; publication uses the authenticated REST API. Build the client with cargo xtask build-web."
                 );
                 return Ok(());
             }
             _ => anyhow::bail!("Unknown argument {arg}"),
         }
+    }
+    if print_workspace_path {
+        ensure!(
+            !login,
+            "--print-workspace-path and --login cannot be combined"
+        );
+        println!("{}", paths::workspace(path)?.display());
+        return Ok(());
     }
     if login {
         ensure!(!local, "--login and --local cannot be combined");
@@ -497,7 +512,7 @@ fn main() -> Result<()> {
     // Hosts can discover the bridge without opening a working copy or
     // starting browser approval. Workspace tools open the working copy on demand.
     let mut startup = Startup::Dormant(Box::new(Options {
-        path: path.clone(),
+        path,
         measurements,
         web,
         headless,
@@ -795,6 +810,7 @@ fn main() -> Result<()> {
                         }
                         let mut value=value.context(if bridge.common.is_some(){"Shared MCP request timed out; acceptance may be unknown. Reopen/reconcile the authoritative assembly before any retry; no automatic retry was performed"}else{"Local WASM client timed out; attach the browser client or check its console"})?;
                         if name == "export_construction" && value["isError"] != true {
+                            let path = bridge.hub.lock().unwrap().workspace.path.clone();
                             value["structuredContent"]["path"] = json!(path);
                             if let Some(text) =
                                 value["content"].as_array_mut().and_then(|a| a.first_mut())
@@ -868,7 +884,7 @@ fn main() -> Result<()> {
 }
 
 struct Options {
-    path: PathBuf,
+    path: Option<PathBuf>,
     measurements: ConnectionMeasurements,
     web: PathBuf,
     headless: bool,
@@ -970,6 +986,11 @@ fn start(runtime: &tokio::runtime::Handle, options: Options) -> Result<Ready> {
         web.join("mcp-pkg/ergo_client.js").exists(),
         "Build the minimal WASM client first: cargo xtask build-web"
     );
+    let default_workspace = path.is_none();
+    let path = paths::workspace(path)?;
+    if default_workspace {
+        paths::create_private_dir(path.parent().unwrap())?;
+    }
     let lock = OpenOptions::new()
         .create(true)
         .read(true)
@@ -1094,20 +1115,14 @@ fn start(runtime: &tokio::runtime::Handle, options: Options) -> Result<Ready> {
     } else {
         None
     };
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(FsPath::new("."));
-    let assets = std::env::var_os("ERGO_MCP_ASSET_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| parent.join(".ergo-assets"));
-    fs::create_dir_all(&assets)?;
     // The hosted origin's synthesized library is mirrored and verified
     // locally; later sessions keep working offline from the mirror.
     let origin = match &publisher {
         Some(publisher) => publisher.url("/")?.to_string(),
         None => std::env::var("ERGO_API_URL").unwrap_or_else(|_| DEFAULT_ORIGIN.into()),
     };
+    let assets = paths::assets(&origin)?;
+    paths::create_private_dir(&assets)?;
     let http = reqwest::Client::builder()
         .timeout(Duration::from_secs(90))
         .build()?;
