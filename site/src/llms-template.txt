@@ -69,7 +69,7 @@ into chat or plugin files.
 If tools do not appear, check that the plugin's dependencies installed. Desktop
 clients need ergo-mcp --help on PATH. If sign-in times out, run the optional
 sign-in command above, then reconnect the agent's Ergo MCP server.
-Working copies live in user state, separate for each launch directory. Use
+Starting with MCP 0.6.0, working copies live in user state, separate for each launch directory. Use
 separate launch directories or explicit --workspace paths for concurrent agents.
 Installing a plugin does not authorize edits or bypass server checks.
 
