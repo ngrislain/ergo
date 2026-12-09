@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+## [v0.7.0] — 2026-12-09
+
+### Changed
+
 - Answer MCP `ping` requests during tool calls while the request queue has room.
 - Use the standard five-minute HTTP deadline for workspace manifest and page reads.
 - Require fixed-pose equilibrium under gravity and the seeded 0.01 g lateral
@@ -651,5 +655,6 @@ Billing-provider automation, exact global nearest-neighbor search, and optical
 material simulation remain future work. Live cloud deployment is separate from
 the repository's mocked infrastructure and isolated application checks.
 
-[Unreleased]: https://github.com/ngrislain/ergo/compare/v0.6.0...HEAD
+[Unreleased]: https://github.com/ngrislain/ergo/compare/v0.7.0...HEAD
+[v0.7.0]: https://github.com/ngrislain/ergo/compare/v0.6.0...v0.7.0
 [v0.6.0]: https://github.com/ngrislain/ergo/compare/v0.5.42...v0.6.0
