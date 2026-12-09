@@ -1,11 +1,16 @@
 //! Native HTTP publication only. The remote server owns authorization, physical
 //! validation, and storage; no local simulation can authorize a remote commit.
+use crate::diagnostics::debug;
 use anyhow::{Context, Result, ensure};
 use ergo_world::WorldExport;
 use reqwest::{Client, Method, Url};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{env, path::PathBuf, time::Duration};
+use std::{
+    env,
+    path::PathBuf,
+    time::{Duration, Instant},
+};
 
 #[path = "login.rs"]
 mod login;
@@ -198,9 +203,14 @@ impl Publisher {
             request = request.timeout(Duration::from_secs(30));
         }
         let endpoint = path.split('?').next().unwrap_or(path);
-        if uses_construction_timeout(&method, endpoint) {
+        let deadline = if uses_construction_timeout(&method, endpoint) {
             request = request.timeout(self.construction_timeout);
-        }
+            "construction"
+        } else if method == Method::HEAD {
+            "freshness"
+        } else {
+            "ordinary"
+        };
         if let Some(token) = &self.token {
             request = request.bearer_auth(token);
         }
@@ -214,17 +224,48 @@ impl Publisher {
                 .header("Content-Type", "application/json")
                 .body(bytes);
         }
+        // Only log fixed route labels. A path can contain IDs or a query cursor.
+        let mut segments = endpoint.rsplit('/');
+        let route = match (segments.next(), segments.next()) {
+            (
+                Some(
+                    label @ ("config" | "allowance" | "user-position" | "me" | "locate"
+                    | "workspace" | "pages" | "groups" | "view" | "download" | "export"
+                    | "assemblies" | "shared-worlds"),
+                ),
+                _,
+            ) => label,
+            (
+                _,
+                Some(label @ ("shared-worlds" | "assemblies" | "groups" | "meshes" | "pieces")),
+            ) => label,
+            _ => "other",
+        };
+        let started = Instant::now();
+        debug(format_args!(
+            "http.request method={method} route={route} deadline={deadline} conditional={}",
+            etag.is_some()
+        ));
         let mut response = request.send().await.map_err(|error| {
             let kind = if error.is_timeout() {
                 "timed out"
             } else {
                 "failed"
             };
+            debug(format_args!(
+                "http.send_failed method={method} route={route} timeout={} elapsed_ms={}",
+                error.is_timeout(),
+                started.elapsed().as_millis()
+            ));
             anyhow::Error::from(error.without_url()).context(format!(
                 "Publication {method} request {kind}; no automatic retry"
             ))
         })?;
         let status = response.status();
+        debug(format_args!(
+            "http.response method={method} route={route} status={status} elapsed_ms={}",
+            started.elapsed().as_millis()
+        ));
         if status == reqwest::StatusCode::NOT_MODIFIED
             || method == Method::HEAD && status.is_success()
         {
@@ -240,13 +281,26 @@ impl Publisher {
             "Publication response exceeds 128 MiB"
         );
         let mut bytes = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(|e| e.without_url())? {
+        while let Some(chunk) = response.chunk().await.map_err(|error| {
+            debug(format_args!(
+                "http.body_failed method={method} route={route} timeout={} bytes={} elapsed_ms={}",
+                error.is_timeout(),
+                bytes.len(),
+                started.elapsed().as_millis()
+            ));
+            error.without_url()
+        })? {
             ensure!(
                 bytes.len() + chunk.len() <= MAX_RESPONSE_BYTES,
                 "Publication response exceeds 128 MiB"
             );
             bytes.extend_from_slice(&chunk);
         }
+        debug(format_args!(
+            "http.body_read method={method} route={route} bytes={} elapsed_ms={}",
+            bytes.len(),
+            started.elapsed().as_millis()
+        ));
         let body = serde_json::from_slice(&bytes)
             .unwrap_or_else(|_| json!({"error":"Non-JSON response from publication API"}));
         if !status.is_success() {

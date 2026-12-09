@@ -103,6 +103,8 @@ def main():
     environment.update(ERGO_GROUND_SOURCE="disabled",ERGO_ISOLATED_FIXTURES="1")
     with tempfile.TemporaryDirectory(prefix="ergo-publish-test-") as temporary:
         directory = pathlib.Path(temporary)
+        debug_log = directory / "bridge.log"
+        environment["ERGO_MCP_LOG_FILE"] = str(debug_log)
         server_environment = {**environment, "ERGO_BIND": f"127.0.0.1:{port}",
                               "ERGO_PUBLIC_URL": url, "ERGO_DATA_DIR": str(directory / "store"),
                               "GOOGLE_CLIENT_ID": "synthetic-test-client",
@@ -269,6 +271,11 @@ def main():
             assert http(world_url, token=tokens["alice"])[1]["revision"] == accepted
             assert http(shared_url, token=tokens["charlie"])[1]["revision"] == paid_commit["revision"]
             assert http(url + "/api/shared-worlds/allowance", token=tokens["charlie"])[1]["unlimited"] is True
+            diagnostics = debug_log.read_text()
+            assert "http.response method=GET route=allowance status=200" in diagnostics
+            assert "http.response method=POST route=assemblies status=422" in diagnostics
+            assert all(token not in diagnostics for token in tokens.values())
+            assert "Agent publication" not in diagnostics and world not in diagnostics
             print("MCP publication passed: real WASM build, signed user delegation, new/existing-world "
                   "publication, accepted-revision geometry read-back, restart persistence, and "
                   "rejection of unauthorized, floating, and unregistered edits; shared editing, "

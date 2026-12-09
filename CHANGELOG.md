@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+- Add opt-in MCP bridge diagnostics on stderr or in a file, with request,
+  startup, browser job, and publication timings.
+
 ## [v0.7.0] — 2026-12-09
 
 ### Changed
