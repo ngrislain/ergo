@@ -626,9 +626,15 @@ fn certify_input_components(
                     if horizontal == DVec2::ZERO {
                         error
                     } else {
+                        let compression = issue.as_ref().map_or_else(String::new, |issue| {
+                            format!(
+                                "; compression check at brick {} ({}): {}",
+                                issue.brick_id, issue.part, issue.reason
+                            )
+                        });
                         Inconclusive(format!(
-                            "seeded X/Z acceleration [{:.6}, {:.6}] g: {error:#}",
-                            horizontal.x, horizontal.y,
+                            "seeded X/Z acceleration [{:.6}, {:.6}] g{compression}: {error:#}",
+                            horizontal.x, horizontal.y
                         ))
                         .into()
                     }

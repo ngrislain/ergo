@@ -185,7 +185,9 @@ The important parts are:
   A convex combination of their witnesses balances any interior sample: balance
   is linear in the applied load, while nonnegative compression, the 0.01 traction
   cone and the existing wrench limits are convex. The ray restriction can miss a
-  feasible lateral load distribution; a failed lateral certification is inconclusive.
+  feasible lateral load distribution. A failed lateral certification is
+  inconclusive. Solver failures identify the acceleration and, when available,
+  the first compression issue.
 - Give each joint an unknown wrench, each horizontal contact patch between
   axis-aligned bodies nonnegative corner forces, each ground contact nonnegative
   reactions, and each permitted foundation anchor an unrestricted reaction.

@@ -222,12 +222,16 @@ def main():
             mcp.close()
             mcp = None
 
-            for token, expected in [(tokens["bob"], 403), ("tampered-token", 401)]:
-                mcp = Mcp(mcp_binary, workspace, url, token, directory, environment)
-                denied = mcp.call("publish_construction", world_id=world)
-                assert denied["isError"] and denied["structuredContent"]["http_status"] == expected, denied
-                mcp.close()
-                mcp = None
+            mcp = Mcp(mcp_binary, workspace, url, tokens["bob"], directory, environment)
+            denied = mcp.call("publish_construction", world_id=world)
+            assert denied["isError"] and denied.get("structuredContent", {}).get("http_status") == 403, denied
+            mcp.close()
+            mcp = None
+            # The bridge falls back to interactive sign-in after this 401.
+            # Check the credential rejection without starting human approval.
+            status, denied = http(url + "/api/shared-worlds/allowance", token="tampered-token")
+            assert status == 401, denied
+            assert http(world_url, token=tokens["alice"])[1]["revision"] == accepted
 
             # MCP-created worlds default to authenticated collaboration. Another
             # signed-in actor can edit, is paced, and can receive a paid entitlement.
