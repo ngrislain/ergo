@@ -99,6 +99,30 @@ The old `.ergo-assets` mirror contains only regenerable data: after confirming
 the new bridge works online, the stopped bridge's old mirror and lock can be
 removed. Paths already passed through `--workspace` need no working-copy migration.
 
+### Debug logs
+
+Verbose diagnostics are off by default. Use `--verbose` to write them to stderr,
+or `--log-file` to append them to a file:
+
+```sh
+ergo-mcp --headless --log-file /absolute/path/ergo-mcp.log
+tail -f /absolute/path/ergo-mcp.log
+```
+
+`--log-file` enables diagnostics and takes precedence over `ERGO_MCP_LOG_FILE`.
+With a plugin, set `ERGO_MCP_LOG_FILE` in the environment inherited by its bridge;
+with a manually configured server, set it in the server's `environment` object.
+Use an existing parent directory. The bridge creates new files with owner-only
+permissions on Unix. Each line includes a Unix timestamp in milliseconds and the
+bridge PID, so multiple instances can append to the same file.
+
+Logs record request and tool lifecycle, startup and browser jobs, and publication
+HTTP route labels, status, timings, and byte counts. They omit tool arguments and
+results, construction payloads, URLs, credentials, and raw browser output. The
+bridge still sends human sign-in and attach links to its ordinary stderr when
+needed; the diagnostic file does not capture them. JSON-RPC replies remain on
+stdout with the same contents.
+
 ## Position and current state
 
 - `get_lego_models` searches/retrieves similar official LDraw or configured custom

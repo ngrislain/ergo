@@ -86,6 +86,7 @@ or HTTP-401-rejected credentials when a tool first needs the workspace.
 Connecting and listing tools do not create workspace files in the current bridge.
 The default working copy lives in user state, separate for each launch directory,
 and projects share a user-level asset cache. See [storage and migration](docs/local-construction-mcp.md#user-storage-and-migration).
+For troubleshooting, see [MCP debug logs](docs/local-construction-mcp.md#debug-logs).
 Browser approval requires a matching v0.5.26-or-newer client
 and deployed browser UI; the older v0.5.25 bundle cannot pick up tokens this way.
 Manual token generation/download remains at `/login#connect`.

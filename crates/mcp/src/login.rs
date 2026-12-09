@@ -108,7 +108,10 @@ pub(super) fn configure(
         publisher = Publisher::new(&url, Some(token))?;
         match runtime.block_on(publisher.request(Method::GET, "/api/shared-worlds/allowance", None))
         {
-            Ok(_) => return Ok(Some(publisher)),
+            Ok(_) => {
+                debug(format_args!("auth.saved_token.accepted"));
+                return Ok(Some(publisher));
+            }
             Err(error)
                 if error
                     .downcast_ref::<RemoteFailure>()
@@ -127,6 +130,7 @@ pub(super) fn configure(
             return Ok(Some(publisher));
         }
     }
+    debug(format_args!("auth.browser_approval.start"));
     let token = runtime.block_on(authorize(&publisher))?;
     let path = match path {
         Some(path) => path,
@@ -134,6 +138,7 @@ pub(super) fn configure(
     };
     save_token(&path, &token).context("Save approved MCP token")?;
     publisher.token = Some(token);
+    debug(format_args!("auth.browser_approval.finish"));
     eprintln!("MCP authorization saved privately to {}.", path.display());
     Ok(Some(publisher))
 }

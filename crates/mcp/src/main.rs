@@ -1,5 +1,6 @@
 //! Thin stdio/REST bridge. Rendering and all time-integrated simulations execute
 //! in the dedicated local browser WASM client, never in this process.
+mod diagnostics;
 mod models;
 mod paths;
 mod publish;
@@ -12,6 +13,7 @@ use axum::{
     response::IntoResponse,
     routing::{get, post},
 };
+use diagnostics::debug;
 use ergo_world::{WorldExport, physical::ConnectionMeasurements};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -22,7 +24,7 @@ use std::{
     path::{Path as FsPath, PathBuf},
     process::{Child, Command, Stdio},
     sync::{Arc, Mutex, mpsc},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tower_http::{services::ServeDir, set_header::SetResponseHeaderLayer};
 
@@ -106,6 +108,11 @@ async fn workspace(
         (1, 1)
     };
     let h = s.hub.lock().unwrap();
+    debug(format_args!(
+        "wasm.workspace revision={} pieces={}",
+        h.workspace.revision,
+        h.workspace.scene.bricks.len()
+    ));
     Ok(Json(
         json!({"scene":h.workspace.scene,"revision":h.workspace.revision,"measurements":h.workspace.measurements,"next_local_id":floor,"next_group_id":group_floor}),
     ))
@@ -122,6 +129,12 @@ async fn update(
     Json(mut update): Json<Update>,
 ) -> std::result::Result<Json<Value>, HttpError> {
     authorized(&s, &headers)?;
+    let started = Instant::now();
+    debug(format_args!(
+        "wasm.update.start revision={} pieces={}",
+        update.expected_revision,
+        update.scene.bricks.len()
+    ));
     let measurements = s.hub.lock().unwrap().workspace.measurements.clone();
     normalize(&mut update.scene, &measurements).map_err(http_error)?;
     {
@@ -138,6 +151,7 @@ async fn update(
     let mut remote = None;
     let mut cache_warning = None;
     if let Some(common) = &s.common {
+        debug(format_args!("wasm.update.shared_commit.start"));
         let mut binding = common.lock().await;
         ensure_update_revision(&s, &update)?;
         let path = s.hub.lock().unwrap().workspace.path.clone();
@@ -166,6 +180,12 @@ async fn update(
             )
             .await;
         let saved = atomic_write(&shared::state_path(&path), &*binding);
+        debug(format_args!(
+            "wasm.update.shared_commit.finish ok={} pending={} binding_saved={}",
+            result.is_ok(),
+            binding.pending,
+            saved.is_ok()
+        ));
         remote = Some(result.map_err(|error| http_error(format!("{error:#}")))?);
         if let Err(error) = saved {
             cache_warning = Some(format!(
@@ -195,6 +215,12 @@ async fn update(
     }
     h.workspace.scene = update.scene;
     h.workspace.revision += 1;
+    debug(format_args!(
+        "wasm.update.finish revision={} cache_warning={} elapsed_ms={}",
+        h.workspace.revision,
+        cache_warning.is_some(),
+        started.elapsed().as_millis()
+    ));
     Ok(Json(
         json!({"revision":h.workspace.revision,"shared_commit":remote,"cache_warning":cache_warning}),
     ))
@@ -216,6 +242,12 @@ async fn next_job(
     authorized(&s, &headers)?;
     let mut h = s.hub.lock().unwrap();
     Ok(if let Some(job) = h.queue.pop_front() {
+        debug(format_args!(
+            "wasm.job.dispatched tool={} revision={} queued={}",
+            job.name,
+            job.revision,
+            h.queue.len()
+        ));
         Json(job).into_response()
     } else {
         StatusCode::NO_CONTENT.into_response()
@@ -233,7 +265,13 @@ async fn complete(
 ) -> std::result::Result<StatusCode, HttpError> {
     authorized(&s, &headers)?;
     if let Some(sender) = s.hub.lock().unwrap().pending.remove(&done.id) {
+        debug(format_args!(
+            "wasm.job.result tool_error={}",
+            done.result["isError"] == true
+        ));
         let _ = sender.send(done.result);
+    } else {
+        debug(format_args!("wasm.job.result ignored_expired=true"));
     }
     Ok(StatusCode::NO_CONTENT)
 }
@@ -391,10 +429,12 @@ impl Drop for Browser {
 }
 fn launch(url: &str, headless: bool, attach: bool, profile: &FsPath) -> Result<Browser> {
     if attach {
+        debug(format_args!("browser.start mode=attach"));
         eprintln!("Attach the minimal local WASM client: {url}");
         return Ok(Browser(None));
     }
     if headless {
+        debug(format_args!("browser.start mode=headless"));
         let executable = std::env::var("ERGO_CHROME_BIN").unwrap_or_else(|_| {
             if cfg!(target_os = "macos") {
                 "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome".into()
@@ -417,8 +457,10 @@ fn launch(url: &str, headless: bool, attach: bool, profile: &FsPath) -> Result<B
             .stderr(Stdio::null())
             .spawn()
             .context("Could not launch headless Chrome; set ERGO_CHROME_BIN or use --attach")?;
+        debug(format_args!("browser.spawned pid={}", child.id()));
         Ok(Browser(Some(child)))
     } else {
+        debug(format_args!("browser.start mode=system"));
         #[cfg(target_os = "macos")]
         let status = Command::new("open").arg(url).status()?;
         #[cfg(not(target_os = "macos"))]
@@ -451,10 +493,16 @@ fn read_mcp_requests(
         if read == 0 {
             return Ok(());
         }
+        if read > MAX_REQUEST_BYTES {
+            debug(format_args!("stdio.request.rejected reason=size_limit"));
+        }
         ensure!(read <= MAX_REQUEST_BYTES, "MCP request exceeds 1 MiB");
         let request: Value = match serde_json::from_slice(&bytes) {
             Ok(request) => request,
             Err(_) => {
+                debug(format_args!(
+                    "stdio.request.rejected reason=invalid_json bytes={read}"
+                ));
                 reply(
                     &json!({"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Invalid JSON"}}),
                 )?;
@@ -465,6 +513,7 @@ fn read_mcp_requests(
             continue;
         };
         if request["method"] == "ping" {
+            debug(format_args!("stdio.ping"));
             reply(&json!({"jsonrpc":"2.0","id":id,"result":{}}))?;
         } else if requests.send(request).is_err() {
             return Ok(());
@@ -495,6 +544,12 @@ fn mcp_ping_replies_before_queued_workspace_calls_are_processed() {
 }
 
 fn main() -> Result<()> {
+    let result = run();
+    debug(format_args!("bridge.exit ok={}", result.is_ok()));
+    result
+}
+
+fn run() -> Result<()> {
     let mut args = std::env::args().skip(1);
     let mut path = None;
     let mut print_workspace_path = false;
@@ -505,6 +560,8 @@ fn main() -> Result<()> {
     let mut publish_token_file = None;
     let mut login = false;
     let mut local = false;
+    let mut verbose = false;
+    let mut log_file = None;
     let mut web = std::env::var_os("ERGO_WEB_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../web"));
@@ -522,6 +579,10 @@ fn main() -> Result<()> {
             "--publish-url" => publish_url = Some(args.next().context("Missing publication URL")?),
             "--login" => login = true,
             "--local" => local = true,
+            "--verbose" => verbose = true,
+            "--log-file" => {
+                log_file = Some(PathBuf::from(args.next().context("Missing log file path")?))
+            }
             "--publish-token-file" => {
                 publish_token_file = Some(PathBuf::from(
                     args.next().context("Missing publication token file")?,
@@ -530,7 +591,7 @@ fn main() -> Result<()> {
             "--web-dir" => web = args.next().context("Missing web directory")?.into(),
             "--help" => {
                 eprintln!(
-                    "ergo-mcp [--workspace path.json] [--measurements file.json] [--attach | --headless] [--web-dir web] [--publish-url HTTPS_ORIGIN] [--publish-token-file FILE] [--local]\nergo-mcp --print-workspace-path [--workspace path.json]\nergo-mcp --login --publish-url HTTPS_ORIGIN [--publish-token-file FILE]\nBy default the working copy is stored in user state, separately for each launch directory. --print-workspace-path prints its path without creating it.\nMissing or rejected credentials open browser sign-in and securely save the approved token. --login completes that setup and exits; --local disables publishing and login. Heavy work runs in the minimal local WASM client; publication uses the authenticated REST API. Build the client with cargo xtask build-web."
+                    "ergo-mcp [--workspace path.json] [--measurements file.json] [--attach | --headless] [--web-dir web] [--publish-url HTTPS_ORIGIN] [--publish-token-file FILE] [--local] [--verbose | --log-file FILE]\nergo-mcp --print-workspace-path [--workspace path.json]\nergo-mcp --login --publish-url HTTPS_ORIGIN [--publish-token-file FILE]\nBy default the working copy is stored in user state, separately for each launch directory. --print-workspace-path prints its path without creating it.\n--verbose writes bridge diagnostics to stderr. --log-file FILE (or ERGO_MCP_LOG_FILE) enables diagnostics and appends them to FILE. The flag takes precedence over the environment. By default verbose diagnostics are off.\nExample: ergo-mcp --headless --log-file ./ergo-mcp.log\nMissing or rejected credentials open browser sign-in and securely save the approved token. --login completes that setup and exits; --local disables publishing and login. Heavy work runs in the minimal local WASM client; publication uses the authenticated REST API. Build the client with cargo xtask build-web."
                 );
                 return Ok(());
             }
@@ -545,6 +606,16 @@ fn main() -> Result<()> {
         println!("{}", paths::workspace(path)?.display());
         return Ok(());
     }
+    let log_file = log_file.or_else(|| {
+        std::env::var_os("ERGO_MCP_LOG_FILE")
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from)
+    });
+    diagnostics::configure(verbose, log_file.as_deref())?;
+    debug(format_args!(
+        "bridge.start version={} local={local} login={login}",
+        env!("CARGO_PKG_VERSION")
+    ));
     if login {
         ensure!(!local, "--login and --local cannot be combined");
         return publish::open_login(publish_url, publish_token_file);
@@ -572,6 +643,7 @@ fn main() -> Result<()> {
             .context("Timed out reading the Ergo server configuration")??
     };
     let shared_mode = world.is_some();
+    debug(format_args!("bridge.discovery.ready shared={shared_mode}"));
     // Hosts can discover the bridge without opening a working copy or
     // starting browser approval. Workspace tools open the working copy on demand.
     let mut startup = Startup::Dormant(Box::new(Options {
@@ -597,6 +669,14 @@ fn main() -> Result<()> {
             continue;
         };
         let method = request.get("method").and_then(Value::as_str).unwrap_or("");
+        let diagnostic_method = match method {
+            "initialize" | "tools/list" | "tools/call" => method,
+            _ => "unknown",
+        };
+        let begun = Instant::now();
+        debug(format_args!(
+            "stdio.request.start method={diagnostic_method}"
+        ));
         let params = request.get("params").cloned().unwrap_or_else(|| json!({}));
         let result: std::result::Result<Value, (i32, String)> = match method {
             "initialize" => {
@@ -621,6 +701,7 @@ fn main() -> Result<()> {
                     .iter()
                     .find(|t| t["name"] == name)
                 {
+                    debug(format_args!("tool.start name={name}"));
                     let arguments = params
                         .get("arguments")
                         .cloned()
@@ -844,12 +925,17 @@ fn main() -> Result<()> {
                         {
                             let mut h = bridge.hub.lock().unwrap();
                             h.pending.insert(job.id.clone(), tx);
+                            debug(format_args!(
+                                "wasm.job.queued tool={} revision={}",
+                                job.name, job.revision
+                            ));
                             h.queue.push_back(job);
                         }
                         // Allow time for local WASM work, publication and read-back.
                         // An outer timeout does not settle the publication outcome.
                         let value = rx.recv_timeout(Duration::from_secs(3600));
                         if value.is_err() {
+                            debug(format_args!("wasm.job.wait_failed tool={name}"));
                             let mut h = bridge.hub.lock().unwrap();
                             h.pending.remove(&job_id);
                             h.queue.retain(|j| j.id != job_id);
@@ -905,6 +991,13 @@ fn main() -> Result<()> {
                         }
                         Ok(value)
                     })();
+                    debug(format_args!(
+                        "tool.finish name={name} ok={} elapsed_ms={}",
+                        response
+                            .as_ref()
+                            .is_ok_and(|value| value["isError"] != true),
+                        begun.elapsed().as_millis()
+                    ));
                     Ok(response.unwrap_or_else(|e|json!({"content":[{"type":"text","text":format!("{e:#}")}],"isError":true})))
                 } else {
                     Err((-32602, format!("Unknown tool: {name}")))
@@ -912,6 +1005,11 @@ fn main() -> Result<()> {
             }
             _ => Err((-32601, format!("Unknown method: {method}"))),
         };
+        debug(format_args!(
+            "stdio.request.finish method={diagnostic_method} rpc_error={} elapsed_ms={}",
+            result.is_err(),
+            begun.elapsed().as_millis()
+        ));
         let response = match result {
             Ok(result) => json!({"jsonrpc":"2.0","id":id,"result":result}),
             Err((code, message)) => {
@@ -971,6 +1069,7 @@ const STARTUP_WAIT: Duration = Duration::from_secs(120);
 impl Startup {
     fn wait(&mut self, runtime: &tokio::runtime::Handle) -> std::result::Result<&Ready, String> {
         if matches!(self, Startup::Dormant(_)) {
+            debug(format_args!("workspace.start"));
             let (started, receiver) = mpsc::channel();
             let Startup::Dormant(options) = std::mem::replace(self, Startup::Pending(receiver))
             else {
@@ -978,7 +1077,9 @@ impl Startup {
             };
             let handle = runtime.clone();
             std::thread::spawn(move || {
-                let _ = started.send(start(&handle, *options).map_err(|e| format!("{e:#}")));
+                let result = start(&handle, *options);
+                debug(format_args!("workspace.start.finish ok={}", result.is_ok()));
+                let _ = started.send(result.map_err(|e| format!("{e:#}")));
             });
         }
         if let Startup::Pending(receiver) = self {
@@ -992,11 +1093,13 @@ impl Startup {
                     Err(mpsc::RecvTimeoutError::Timeout) => {
                         if let Some(url) = publish::pending_sign_in() {
                             if begun.elapsed() >= SIGN_IN_WAIT {
+                                debug(format_args!("workspace.start.waiting_for_sign_in"));
                                 return Err(format!(
                                     "Ergo is waiting for browser sign-in. Ask the user to open {url}, sign in and approve this MCP server, then retry; the approved token is saved for later sessions."
                                 ));
                             }
                         } else if begun.elapsed() >= STARTUP_WAIT {
+                            debug(format_args!("workspace.start.waiting_for_runtime"));
                             return Err("Ergo MCP is still loading the shared world and part library; retry shortly.".into());
                         }
                     }
@@ -1045,6 +1148,9 @@ fn start(runtime: &tokio::runtime::Handle, options: Options) -> Result<Ready> {
         .truncate(false)
         .open(path.with_extension("mcp.lock"))?;
     fs2::FileExt::try_lock_exclusive(&lock).context("Working copy is already open")?;
+    debug(format_args!(
+        "workspace.locked default_path={default_workspace}"
+    ));
     let publisher = if local {
         None
     } else {
@@ -1055,6 +1161,10 @@ fn start(runtime: &tokio::runtime::Handle, options: Options) -> Result<Ready> {
         && shared::load_binding(&shared::state_path(&path))?
             .assembly_id
             .is_some();
+    debug(format_args!(
+        "workspace.binding publisher_configured={} existing_binding={bound}",
+        publisher.is_some()
+    ));
     let mut scene = if path.exists() && !bound {
         ensure!(
             path.metadata()?.len() <= 128 * 1024 * 1024,
@@ -1176,8 +1286,17 @@ fn start(runtime: &tokio::runtime::Handle, options: Options) -> Result<Ready> {
     let store: Arc<dyn object_store::ObjectStore> = Arc::new(
         object_store::local::LocalFileSystem::new_with_prefix(assets)?,
     );
-    let (library, part_library) =
-        runtime.block_on(ergo_assets::library::mirror(&*store, &http, &origin))?;
+    let (library, part_library) = {
+        let started = Instant::now();
+        debug(format_args!("workspace.library.start"));
+        let result = runtime.block_on(ergo_assets::library::mirror(&*store, &http, &origin));
+        debug(format_args!(
+            "workspace.library.finish ok={} elapsed_ms={}",
+            result.is_ok(),
+            started.elapsed().as_millis()
+        ));
+        result?
+    };
     ergo_world::part_library::install(library)?;
     let parts =
         ergo_assets::PartCache::new(store, String::new())?.with_origin(http.clone(), &origin);

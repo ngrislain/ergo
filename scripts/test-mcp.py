@@ -18,9 +18,13 @@ def main():
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="ergo-mcp-test-") as directory:
         workspace = pathlib.Path(directory) / "construction.json"
+        debug_log = pathlib.Path(directory) / "bridge.log"
+        debug_log.write_text("Previous log entry\n")
         environment = library_fixture.offline_mcp(dict(os.environ), pathlib.Path(directory) / "library")
+        environment["ERGO_MCP_LOG_FILE"] = str(pathlib.Path(directory) / "environment.log")
         process = subprocess.Popen(
-            [str(pathlib.Path(args.binary).resolve()), "--workspace", str(workspace), "--headless", "--local"],
+            [str(pathlib.Path(args.binary).resolve()), "--workspace", str(workspace),
+             "--headless", "--local", "--log-file", str(debug_log)],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             text=True,
             env=environment,
@@ -210,6 +214,16 @@ def main():
             process.wait(timeout=10)
             stderr = process.stderr.read()
             assert process.returncode == 0, stderr
+        diagnostics = debug_log.read_text()
+        assert diagnostics.startswith("Previous log entry\n")
+        assert not pathlib.Path(environment["ERGO_MCP_LOG_FILE"]).exists()
+        assert "bridge.discovery.ready" in diagnostics
+        assert "tool.start name=get_build_feedback" in diagnostics
+        assert "wasm.job.dispatched tool=place_brick" in diagnostics
+        assert "wasm.update.finish" in diagnostics
+        assert "bridge.exit ok=true" in diagnostics
+        assert "A minifigure-scale house" not in diagnostics
+        assert "tool.start" not in stderr
 
 
 if __name__ == "__main__":
