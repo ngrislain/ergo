@@ -17,6 +17,7 @@ use std::{borrow::Cow, cell::RefCell, collections::VecDeque};
 
 const CACHE_BODIES: usize = 64;
 const MAX_BODY_BYTES: usize = 16 * 1024;
+const CANDIDATE_PAGE_SIZE: usize = 128;
 #[cfg(test)]
 #[path = "tests_validation_input.rs"]
 mod tests;
@@ -161,13 +162,10 @@ impl Iterator for Candidates<'_> {
                 self.bounds.min.to_array(),
                 self.bounds.max.to_array(),
                 self.after,
-                128,
+                CANDIDATE_PAGE_SIZE,
             ) {
                 Ok(page) => {
-                    if page.is_empty() {
-                        self.done = true;
-                        return None;
-                    }
+                    self.done = page.len() < CANDIDATE_PAGE_SIZE;
                     self.page = page.into();
                 }
                 Err(error) => {

@@ -1,5 +1,5 @@
 use super::*;
-use ergo_transactions::Repository;
+use ergo_transactions::{Repository, spill::SpillLimits};
 use ergo_world::{
     WorldExport,
     demo::Demo,
@@ -10,10 +10,16 @@ use glam::{DMat3, DVec3};
 use std::sync::Arc;
 
 async fn transaction() -> Transaction {
+    transaction_with_limits(SpillLimits::default()).await
+}
+
+async fn transaction_with_limits(limits: SpillLimits) -> Transaction {
     let repo = Repository::new(
         Arc::new(object_store::memory::InMemory::new()),
         "physical-input",
     )
+    .unwrap()
+    .with_spill_limits(limits)
     .unwrap();
     repo.create("main").await.unwrap();
     repo.begin("main").await.unwrap()
@@ -313,13 +319,23 @@ async fn a_large_connected_compression_component_keeps_only_bounded_body_pages()
         equilibrium::SolverWorkspace,
         validation::{ValidationConstraints, ValidationRecord},
     };
+    let limits = SpillLimits {
+        database_bytes: 16 * 1024 * 1024,
+        cache_kib: 64,
+    };
+    let tx = transaction_with_limits(limits).await;
     let mut demo = Demo::new();
-    for h in 0..2048 {
-        demo.add("3005", 4, 0., h as f64, 0.);
+    for i in 0..1024 {
+        let x = 2. * f64::from(i);
+        demo.add("3003", 4, x, 0., 0.);
+        if i != 1023 {
+            demo.add("3003", 4, x + 1., 1., 0.);
+        }
     }
+    demo.add("3003", 4, 1., 2., 0.);
     let source = scene(demo);
-    let tx = transaction().await;
     let input = input(&tx, &source, &Default::default());
+    drop(source);
     let mut workspace =
         super::super::equilibrium_workspace::NativeSolverWorkspace::new(&tx).unwrap();
     let mut constraints = ValidationConstraints::new(workspace.new_state().unwrap());
@@ -335,8 +351,18 @@ async fn a_large_connected_compression_component_keeps_only_bounded_body_pages()
     assert_eq!(report.stability_components, 1);
     assert_eq!(report.largest_equilibrium_component, 0);
     assert_eq!(constraints.len(), 2047);
+    let loads = report.seeded_loads.unwrap();
+    assert_eq!(loads.seed, 42);
+    assert_eq!(loads.samples, 30);
+    assert!((1..30).contains(&loads.extreme_cases));
     assert_eq!(workspace.plan_len(), 0);
     assert!(input.cache.borrow().len() <= CACHE_BODIES);
+    let spill_bytes = tx.spill_database_bytes().unwrap();
+    assert!(
+        spill_bytes > (limits.cache_kib * 1024) as u64
+            && spill_bytes <= limits.database_bytes as u64,
+        "spill database uses {spill_bytes} bytes"
+    );
     let (state, _) = workspace.validation_state();
     assert!(matches!(
         state

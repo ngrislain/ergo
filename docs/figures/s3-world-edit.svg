@@ -36,7 +36,7 @@
   <rect x="40" y="310" width="328" height="93" rx="8" fill="#e8f1f6"/>
   <text x="58" y="338" class="label">1 · Validate the edit</text>
   <text x="58" y="363" class="body">Find affected neighbours and rules.</text>
-  <text x="58" y="385" class="body">Check permissions and physical stability.</text>
+  <text x="58" y="385" class="body">Check permissions, gravity and lateral loads.</text>
   <path d="M371 357H391" class="arrow"/>
   <rect x="396" y="310" width="328" height="93" rx="8" fill="#e8f1f6"/>
   <text x="414" y="338" class="label">2 · Stage a new root</text>

@@ -291,6 +291,7 @@ mod storage_tests {
             masses: vec![0.0016; 2],
             force_tolerance: 1e-6,
             torque_tolerance: 1e-8,
+            load: StaticLoad::GRAVITY,
         };
         for planner in [true, false] {
             let mut workspace = FaultWorkspace {

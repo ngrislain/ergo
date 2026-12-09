@@ -23,6 +23,7 @@ pub mod physical;
 #[cfg(feature = "simulation")]
 pub mod physics;
 pub mod placement;
+mod shake;
 #[cfg(feature = "simulation")]
 pub mod solidity;
 pub mod spatial;

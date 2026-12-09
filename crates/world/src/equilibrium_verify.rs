@@ -110,7 +110,7 @@ impl WitnessVerifier {
         owned: Option<&[bool]>,
         state: &dyn ValidationState,
     ) -> Result<Certificate> {
-        use crate::physical::{GRAVITY_M_S2, to_meters};
+        use crate::physical::to_meters;
         ensure!(
             layout == &Layout::of_input(problem)
                 && x.reaction_len() == layout.columns
@@ -136,6 +136,8 @@ impl WitnessVerifier {
         let torque_tol = problem.tolerances().1.max(1e-9 * total);
         let origin = to_meters(problem.body(0)?.bounds.center());
         let at = |p: DVec3| to_meters(p) - origin;
+        let load = problem.load();
+        let direction = load.reaction_direction();
         let mut certificate = Certificate::default();
         for j in 0..problem.size().joints {
             let joint = problem.joint(j)?;
@@ -213,7 +215,7 @@ impl WitnessVerifier {
                 }
             };
             add(
-                DVec3::NEG_Y * problem.mass(body)? * GRAVITY_M_S2,
+                load.body_force(problem.mass(body)?),
                 at(brick.bounds.center()),
                 DVec3::ZERO,
             );
@@ -252,14 +254,14 @@ impl WitnessVerifier {
                             .enumerate()
                             {
                                 add(
-                                    DVec3::Y * x.reaction(layout.contact + i * 4 + corner)? * sign,
+                                    direction * x.reaction(layout.contact + i * 4 + corner)? * sign,
                                     at(DVec3::new(cx, p.min.y, cz)),
                                     DVec3::ZERO,
                                 );
                             }
                         }
                         4 => add(
-                            DVec3::Y * x.reaction(layout.support + i)?,
+                            direction * x.reaction(layout.support + i)?,
                             at(problem.support(i)?.1),
                             DVec3::ZERO,
                         ),

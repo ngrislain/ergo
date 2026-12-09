@@ -157,6 +157,9 @@ def main():
             assert receipt["published"] and receipt["publication_state"] == "confirmed", receipt
             assert receipt["audit"]["actor"] == "alice"
             assert receipt["audit"]["validation"]["checked_bricks"] == 1
+            local_loads = placed["structuredContent"]["stability_report"]["seeded_loads"]
+            assert local_loads["seed"] == 42 and local_loads["samples"] == 30, local_loads
+            assert receipt["audit"]["validation"]["seeded_loads"] == local_loads
             world = receipt["world_id"]
             world_url = url + "/api/shared-worlds/" + world
             first_piece = receipt["pieces"]["1"]
@@ -178,7 +181,7 @@ def main():
             assert second["accepted_revision"] != receipt["accepted_revision"]
             accepted = second["accepted_revision"]
 
-            # An upright stack may use contact-only gravity support. Floating
+            # An upright stack may use contact-only support in both cases. Floating
             # geometry and hanging bonds still need real support/calibration.
             stacked=mcp.call("place_brick",part="3003",color=4,min_corner=[10,0,1])
             assert stacked['structuredContent']['publication_ready'],stacked

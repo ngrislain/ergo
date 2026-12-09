@@ -1,8 +1,9 @@
 # Coupled partitioned static stability
 
 Implemented in **v0.5.35**, on native and WASM. This
-extends the same fixed-pose, nominal-contact/connector model; it is not elasticity,
-settling, earthquake simulation or a real-ABS strength guarantee.
+extends the same fixed-pose, nominal-contact/connector model. Publication runs
+the solver for gravity and the extremal [seeded lateral loads](validation-gates.md#3-gravity-and-seeded-lateral-loads-must-balance)
+as needed, one case at a time.
 
 ## One physical model, bounded local solves
 

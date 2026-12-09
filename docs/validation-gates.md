@@ -1,7 +1,8 @@
 # Where the server checks a construction before commit
 
 This is a source map of the **implemented** persistence gate. It distinguishes
-body-box nonpenetration, connection modeling, and static gravity equilibrium.
+body-box nonpenetration, connection modeling, and fixed-pose equilibrium under
+gravity and seeded horizontal acceleration.
 The current gate does not implement every requested real-brick connection rule.
 
 ## Request to accepted commit
@@ -14,8 +15,8 @@ For `POST /api/shared-worlds/{id}/commits`:
    permissions, stages mutations, discovers old and new affected dependencies,
    and calls `ws.validate(&affected)` before returning a `Prepared` value.
 3. [`Working::validate`](../crates/server/src/shared/working.rs)
-   reconstructs the complete affected scene, infers supported stud connections,
-   calls `validate_static_with_measurements` with the world's frozen server-owned
+   streams the complete affected domain, infers supported stud connections,
+   calls `validate_constraints_with_workspace` with the world's frozen server-owned
    measurement book; joints the book does not cover take the reviewed connector
    estimates, and joints with neither carry no load.
    It also checks every instance in retained source-model blobs, including unused
@@ -25,13 +26,19 @@ For `POST /api/shared-worlds/{id}/commits`:
    the transaction's conditional `commit`. A changed dependency causes a conflict;
    disjoint dependencies can rebase according to the transaction rules.
 
+Sparse workspace PATCHes also run the complete affected-domain gate. A local
+HTTP regression loads only the lower brick of a stack, rejects a move that would
+leave the unloaded upper brick unsupported, and accepts a recolour from the same
+base revision. Local validation applies to its inputs: a remote publication also
+depends on the accepted revision, complete neighbours, frozen model, permissions
+and server resource limits.
+
 Assembly imports run the same affected-domain validator in
 [`Service::import`](../crates/server/src/shared/mod.rs). Private
 `POST /api/worlds` snapshots call
-[`Store::save`](../crates/server/src/store.rs), which invokes the same static
-validator and applies required measurements before writing the manifest. Internal
-read-only fixture examples are explicitly marked as idealized; ordinary user
-publication cannot inherit that exemption.
+[`Store::save`](../crates/server/src/store.rs), which invokes the same fixed-pose
+load profile over the supplied scene before writing the manifest. Internal
+read-only fixture examples retain gravity-only checks and idealized capacities.
 
 Single and batch assembly replacements share
 [`replace_assemblies`](../crates/server/src/shared/authoring.rs). A batch discovers
@@ -148,7 +155,7 @@ permits compressive supporting contact without a stud joint and
 checks each supported component; it does not require an entire shared world to
 be one connected assembly.
 
-## 3. Gravity must be balanced by admissible reactions
+## 3. Gravity and seeded lateral loads must balance
 
 [`certify_components`](../crates/world/src/validation.rs) first discovers complete
 independent contact/joint islands with
@@ -159,14 +166,26 @@ equilibrium problem at the submitted pose and
 [`equilibrium::certify`](../crates/world/src/equilibrium.rs) solves it:
 
 $$
-\sum \mathbf{F}_{reaction} + m\mathbf{g} = 0,
+\sum \mathbf{F}_{reaction} + m(\mathbf{g} + \mathbf{a}_h) = 0,
 \qquad
 \sum \boldsymbol\tau = 0.
 $$
 
 The important parts are:
 
-- Use sourced masses and apply gravity to every body.
+- Use sourced masses and apply the same effective acceleration to every body.
+  Check gravity alone and the 30 samples of the small-shake sequence (seed 42,
+  0.1 s intervals, peak bound 0.01 g) at the submitted pose.
+- For each extremal sample, test ground and inter-brick bearing forces along the
+  ray opposite the effective acceleration. Each force is nonnegative (no
+  tension) and assumes a tangential-to-normal traction ratio of at most 0.01.
+  This is a model assumption; friction is not measured here. Gravity alone keeps
+  vertical reactions. Registered connector capacities are unchanged.
+- Solve only for the acceleration vectors on the convex hull of the samples.
+  A convex combination of their witnesses balances any interior sample: balance
+  is linear in the applied load, while nonnegative compression, the 0.01 traction
+  cone and the existing wrench limits are convex. The ray restriction can miss a
+  feasible lateral load distribution; a failed lateral certification is inconclusive.
 - Give each joint an unknown wrench, each horizontal contact patch between
   axis-aligned bodies nonnegative corner forces, each ground contact nonnegative
   reactions, and each permitted foundation anchor an unrestricted reaction.
@@ -189,10 +208,12 @@ The important parts are:
   `validation_state:"inconclusive"`; it proves no physical instability and never
   falls back to an unbounded full-island factorization.
 
-A faster constructive path is tried first for each unanchored island: it balances
-loads top-to-bottom through nonnegative reactions inside horizontal support
-patches with zero joint wrench, and its result is a feasible point of the same
-problem. Own weights are initialized on demand; processed accumulated loads are
+A faster constructive path projects each load's line of action onto a common
+horizontal plane and balances loads top-to-bottom through nonnegative reactions
+inside the projected support patches, with zero joint wrench. The general solver
+reuses the same canonical, disk-backed island geometry across any cases that need
+it and only keeps the current case's reaction witness.
+Own weights are initialized on demand; processed accumulated loads are
 discarded, retaining only the pending-load frontier rather than a whole-scene
 load vector. Shared-native geometry uses normalized disk-backed bodies and paged
 conservative spatial candidates through the common validation gate. Component
@@ -215,10 +236,10 @@ and compare velocity/acceleration fields with zero. The report's
 zero-motion trajectory. Under the declared model, balanced forces/moments are
 the zero-acceleration condition at rest.
 
-This certificate searches all load distributions of the declared model, but it is
-not a real-world structural-safety certificate: capacities are measured lower
-bounds or reviewed estimates, and bodies are rigid.
-Client gravity and small-shake diagnostics do not replace this gate. Their
+This certificate checks rigid-body equilibrium at one pose under the declared
+loads and capacities. It does not certify displacement, sliding, shaking
+duration, dynamic response, or real-world structural safety.
+Client gravity and time-stepped small-shake diagnostics are separate. Their
 results disclose missing or omitted connections, and tall loose stacks need
 solver-convergence qualification before a failed run justifies physical claims
 or destructive cleanup.

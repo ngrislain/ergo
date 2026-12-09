@@ -100,6 +100,8 @@ The transient SQLite RTree covers nominal bounds, registered connectors, reviewe
 bearing faces and collision profiles. Its stored f32 bounds round outward; exact
 f64 predicates still decide physical relations. Queries enumerate all candidates
 in ordinal order through at most 128 IDs per page, never a truncated neighbor set.
+Short pages end the query directly, which avoids an extra index read for sparse
+neighbourhoods.
 The adapter checks the actual index row count and SQLite `rtreecheck` parent/node
 containment and mapping integrity, then the common gate checks every
 body's identity, frozen-model normalization and conservative stored envelope before
@@ -176,6 +178,11 @@ total filesystem quota**. SQLite bookkeeping, SDK buffers, filesystem cache,
 parallel transactions and individual decoded records add overhead. SQLite
 temporary storage uses files. No server RAM setting is increased.
 An unlimited authoring account does not remove these processing-resource limits.
+A local regression runs gravity and seeded lateral cases on a connected
+2,048-brick wall through the native publication validator with a 64 KiB SQLite
+cache and a 16 MiB database quota. Load cases run sequentially, using the same
+bounded caches and one reaction workspace; only islands of at most 16 bodies
+use an in-memory compression frontier.
 
 Rust callers can use `Repository::with_spill_limits(SpillLimits)` and inspect
 `Transaction::spill_database_bytes()`. Shared-server configuration uses:

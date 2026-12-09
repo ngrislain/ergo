@@ -1,4 +1,5 @@
-//! Read-only static validation using the same kernel as server/WASM admission.
+//! Read-only validation of a complete local export using the publication load
+//! profile. The server separately checks the current affected world domain.
 use anyhow::{Context, Result, ensure};
 
 fn main() -> Result<()> {
@@ -13,21 +14,21 @@ fn main() -> Result<()> {
         &std::fs::read(&args[1]).with_context(|| format!("Read {}", args[1]))?,
     )?;
     // A native construction, a materialized export or a shared workspace response.
-    let bytes = std::fs::read(&args[2])?;
-    let raw: serde_json::Value = serde_json::from_slice(&bytes)?;
-    let mut scene: ergo_world::WorldExport = if raw["format"] == "ergo-construction-1" {
-        ergo_world::storage::decode(&bytes)?
-    } else if raw.get("scene").is_some() {
-        serde_json::from_value(raw["scene"].clone())?
-    } else {
-        serde_json::from_value(raw)?
+    let mut scene = {
+        let bytes = std::fs::read(&args[2])?;
+        let mut raw: serde_json::Value = serde_json::from_slice(&bytes)?;
+        if raw["format"] == ergo_world::storage::FORMAT {
+            drop(raw);
+            ergo_world::storage::decode(&bytes)?
+        } else if let Some(scene) = raw.get_mut("scene") {
+            serde_json::from_value(scene.take())?
+        } else {
+            serde_json::from_value(raw)?
+        }
     };
     let measurements = ergo_world::physical::ConnectionMeasurements::default();
-    let result = ergo_world::validation::validate_static_with_measurements(
-        &mut scene,
-        Default::default(),
-        &measurements,
-    );
+    let result =
+        ergo_world::validation::validate_publication(&mut scene, Default::default(), &measurements);
     let value = match result {
         Ok(report) => {
             serde_json::json!({"execution":"native-ergo-world-static","brick_count":scene.bricks.len(),

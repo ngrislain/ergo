@@ -140,11 +140,11 @@ use explicit floating-point/solver tolerances, not exact equality. Defaults are
 {"steps": 1, "position_tolerance": 0.001, "rotation_tolerance_radians": 0.0001}
 ```
 
-The result includes the local static certificate, pose changes, velocity/breakage
+The result includes the local gravity-only static certificate, pose changes, velocity/breakage
 diagnostics, and calibration completeness. It does not require many settling
 steps or treat one step as proof against later disturbances. The deployed server
-uses its own numerical tolerances and a **zero-step** static commit certificate;
-local settings cannot override it.
+uses its own numerical tolerances and a **zero-step** certificate for gravity
+and the seeded lateral profile; local settings cannot override it.
 
 `test_stability_by_earthquake` accepts a given local shaking intensity:
 
@@ -276,7 +276,9 @@ and missing measurements are disclosed; unmeasured joints are idealized
 diagnostics. `connection_model:"contacts_only"` removes joints explicitly and
 always discloses that clutch strength is not certified. Neither setting upgrades
 missing part provenance to a calibrated result. These tests are client
-diagnostics; authoritative publication still uses its independent static gate.
+diagnostics. The [publication gate](validation-gates.md#3-gravity-and-seeded-lateral-loads-must-balance)
+uses the same seeded acceleration samples at the submitted pose without
+integrating motion or using the diagnostic's connector estimates.
 
 `connection_model:"estimated"` is a separate explicit ballpark mode. It reports
 the exact `ergo-stud-ballpark-v2` force and torque assumptions and unsupported

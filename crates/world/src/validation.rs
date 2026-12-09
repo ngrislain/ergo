@@ -1,11 +1,10 @@
-//! Persistence gate: no penetrating nominal body boxes, plus a conservative
-//! static support/constraint-wrench certificate. No time integration runs here.
-//! declared simplified model, not real ABS stress, clutch strength, or earthquakes.
+//! Nominal geometry checks and fixed-pose stability under gravity and, for
+//! publication, a reproducible set of small lateral loads. No time integration.
 #[cfg(test)]
 use crate::equilibrium::Bodies;
-use crate::equilibrium::ProblemInput;
+use crate::equilibrium::{Inconclusive, ProblemInput, StaticLoad};
 use crate::{Brick, WorldExport, constraints};
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use glam::{DVec2, DVec3};
 use serde::{Deserialize, Serialize};
 
@@ -87,12 +86,26 @@ pub struct ValidationReport {
     pub largest_equilibrium_component: usize,
     #[serde(default)]
     pub equilibrium_solver: crate::equilibrium::SolverStats,
+    /// Present for the publication load profile, absent for gravity-only checks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seeded_loads: Option<SeededLoadReport>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compression_issue: Option<CompressionIssue>,
     #[serde(default)]
     pub physical_calibration: String,
     #[serde(default)]
     pub tolerances: StaticTolerances,
+}
+
+/// The reproducible, fixed-pose lateral load profile used for publication.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SeededLoadReport {
+    pub seed: u64,
+    pub peak_acceleration_g: f64,
+    pub interval_s: f64,
+    pub samples: u32,
+    pub extreme_cases: usize,
+    pub required_traction_ratio: f64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -166,19 +179,58 @@ pub fn validate_static_with_workspace(
     measurements: &crate::physical::ConnectionMeasurements,
     workspace: &mut dyn crate::equilibrium::SolverWorkspace,
 ) -> Result<ValidationReport> {
+    validate_scene(
+        scene,
+        tolerances,
+        measurements,
+        workspace,
+        LoadProfile::Gravity,
+    )
+}
+
+/// Certify the publication load cases on a complete local scene. The server
+/// uses the same gate on the affected world domain and its frozen model.
+pub fn validate_publication(
+    scene: &mut WorldExport,
+    tolerances: StaticTolerances,
+    measurements: &crate::physical::ConnectionMeasurements,
+) -> Result<ValidationReport> {
+    validate_scene(
+        scene,
+        tolerances,
+        measurements,
+        &mut crate::equilibrium::MemoryWorkspace::default(),
+        LoadProfile::Publication,
+    )
+}
+
+#[derive(Clone, Copy)]
+enum LoadProfile {
+    Gravity,
+    Publication,
+}
+
+fn validate_scene(
+    scene: &mut WorldExport,
+    tolerances: StaticTolerances,
+    measurements: &crate::physical::ConnectionMeasurements,
+    workspace: &mut dyn crate::equilibrium::SolverWorkspace,
+    profile: LoadProfile,
+) -> Result<ValidationReport> {
     measurements.normalize_scene(scene)?;
     crate::groups::validate(&scene.bricks, &scene.groups)?;
     if let Some(model) = &scene.model {
         model.validate_isometries()?;
     }
     let input = input::SliceInput::new(&scene.bricks);
-    validate_input_with_workspace(
+    validate_input(
         &input,
         &mut scene.joints,
         &scene.fixed_bricks,
         tolerances,
         measurements,
         workspace,
+        profile,
     )
 }
 /// Physical gate over normalized, indexed body access. Authoring group/model
@@ -191,6 +243,26 @@ pub fn validate_input_with_workspace(
     measurements: &crate::physical::ConnectionMeasurements,
     workspace: &mut dyn crate::equilibrium::SolverWorkspace,
 ) -> Result<ValidationReport> {
+    validate_input(
+        input,
+        joints,
+        fixed,
+        tolerances,
+        measurements,
+        workspace,
+        LoadProfile::Gravity,
+    )
+}
+
+fn validate_input(
+    input: &dyn ValidationInput,
+    joints: &mut Vec<crate::JointSpec>,
+    fixed: &[u32],
+    tolerances: StaticTolerances,
+    measurements: &crate::physical::ConnectionMeasurements,
+    workspace: &mut dyn crate::equilibrium::SolverWorkspace,
+    profile: LoadProfile,
+) -> Result<ValidationReport> {
     let mut constraints = ValidationConstraints::new(workspace.new_state()?);
     for joint in joints.iter() {
         constraints.push_joint(joint.clone())?;
@@ -198,18 +270,20 @@ pub fn validate_input_with_workspace(
     for &id in fixed {
         constraints.push_anchor(id)?;
     }
-    let report = validate_constraints_with_workspace(
+    let report = validate_constraints(
         input,
         &mut constraints,
         tolerances,
         measurements,
         workspace,
+        profile,
     )?;
     *joints = (0..constraints.len())
         .map(|i| constraints.joint(i))
         .collect::<Result<_>>()?;
     Ok(report)
 }
+/// Authoritative physical gate on the complete, indexed affected domain.
 pub fn validate_constraints_with_workspace(
     input: &dyn ValidationInput,
     joints: &mut ValidationConstraints,
@@ -217,7 +291,24 @@ pub fn validate_constraints_with_workspace(
     measurements: &crate::physical::ConnectionMeasurements,
     workspace: &mut dyn crate::equilibrium::SolverWorkspace,
 ) -> Result<ValidationReport> {
-    use anyhow::Context;
+    validate_constraints(
+        input,
+        joints,
+        tolerances,
+        measurements,
+        workspace,
+        LoadProfile::Publication,
+    )
+}
+
+fn validate_constraints(
+    input: &dyn ValidationInput,
+    joints: &mut ValidationConstraints,
+    tolerances: StaticTolerances,
+    measurements: &crate::physical::ConnectionMeasurements,
+    workspace: &mut dyn crate::equilibrium::SolverWorkspace,
+    profile: LoadProfile,
+) -> Result<ValidationReport> {
     measurements.validate()?;
     tolerances.validate()?;
     ensure!(
@@ -371,7 +462,29 @@ pub fn validate_constraints_with_workspace(
         measurements.apply_pair(&a, &b, &mut joint)?;
         joints.put_joint(i, joint)?;
     }
-    let stability = certify_input_components(input, joints, tolerances, measurements, workspace)?;
+    use crate::shake;
+    let horizontal_loads = match profile {
+        LoadProfile::Gravity => Vec::new(),
+        LoadProfile::Publication => convex_hull(
+            (0..shake::SAMPLES)
+                .map(|index| {
+                    shake::horizontal_acceleration(
+                        shake::SEED,
+                        index.into(),
+                        shake::PEAK_ACCELERATION_G,
+                    ) / crate::physical::GRAVITY_M_S2
+                })
+                .collect(),
+        ),
+    };
+    let stability = certify_input_components(
+        input,
+        joints,
+        tolerances,
+        measurements,
+        workspace,
+        &horizontal_loads,
+    )?;
     let report = ValidationReport {
         collision_model:
             "nominal body boxes with finite registered connector clearance; visual studs excluded"
@@ -389,7 +502,15 @@ pub fn validate_constraints_with_workspace(
         max_joint_utilisation: stability.certificate.max_utilisation,
         stability_components: stability.components,
         largest_equilibrium_component: stability.largest_equilibrium_component,
-        equilibrium_solver:stability.certificate.solver,
+        equilibrium_solver: stability.certificate.solver,
+        seeded_loads: matches!(profile, LoadProfile::Publication).then_some(SeededLoadReport {
+            seed: shake::SEED,
+            peak_acceleration_g: shake::PEAK_ACCELERATION_G,
+            interval_s: shake::INTERVAL_S,
+            samples: shake::SAMPLES,
+            extreme_cases: horizontal_loads.len(),
+            required_traction_ratio: shake::PEAK_ACCELERATION_G,
+        }),
         compression_issue: stability.compression_issue,
         physical_calibration:
             "Metric dimensions and catalog masses; joint capacities from the measurement book or reviewed estimates".into(),
@@ -431,6 +552,7 @@ fn certify_components(
         tol,
         measurements,
         workspace,
+        &[],
     )
 }
 fn certify_input_components(
@@ -439,6 +561,7 @@ fn certify_input_components(
     tol: StaticTolerances,
     measurements: &crate::physical::ConnectionMeasurements,
     workspace: &mut dyn crate::equilibrium::SolverWorkspace,
+    horizontal_loads: &[DVec2],
 ) -> Result<StabilityCertificate> {
     let count = {
         let (state, _) = workspace.validation_state();
@@ -452,47 +575,79 @@ fn certify_input_components(
         largest_equilibrium_component: 0,
     };
     for component in 0..count {
-        let store = workspace.new_state()?;
-        let (problem, issue) = {
-            let (state, compression) = workspace.validation_state();
-            let island = components::ComponentInput::new(input, state, component)?;
-            // A constructive contact-only proof remains valid even with joints:
-            // all their wrenches can be zero, without assuming unknown clutch loads.
-            let issue = if !island.anchored {
-                compression_issue_input(&island, tol, measurements, compression)?
-            } else {
-                None
+        let mut problem = None;
+        let mut loaded_joints = 0;
+        // Bearing reactions for the extreme loads lie in |F_horizontal| ≤
+        // 0.01 F_normal. That cone and the joint limits are convex, so mixing
+        // complete witnesses proves the interior samples without solving them.
+        for horizontal in std::iter::once(DVec2::ZERO).chain(horizontal_loads.iter().copied()) {
+            let load = StaticLoad::with_horizontal_g(horizontal);
+            let issue = {
+                let (state, compression) = workspace.validation_state();
+                let island = components::ComponentInput::new(input, state, component)?;
+                if island.anchored {
+                    None
+                } else {
+                    // Small islands have a fixed upper bound on frontier records;
+                    // avoid repeated disk writes when many tiny islands fit in RAM.
+                    let mut small_state = MemoryValidationState::default();
+                    let compression = if island.bodies <= 16 {
+                        &mut small_state as &mut dyn ValidationState
+                    } else {
+                        compression
+                    };
+                    let issue =
+                        compression_issue_input(&island, tol, measurements, compression, load)?;
+                    if issue.is_none() {
+                        continue;
+                    }
+                    issue
+                }
             };
-            if !island.anchored && issue.is_none() {
-                continue;
+            if problem.is_none() {
+                let store = workspace.new_state()?;
+                let (state, _) = workspace.validation_state();
+                let island = components::ComponentInput::new(input, state, component)?;
+                let constraints =
+                    (0..island.joints).map(|i| island.joint_index(i).and_then(|j| joints.joint(j)));
+                problem = Some(build_problem(
+                    &island,
+                    constraints,
+                    |i| island.is_anchored(i),
+                    tol,
+                    measurements,
+                    store,
+                )?);
             }
-            let constraints =
-                (0..island.joints).map(|i| island.joint_index(i).and_then(|j| joints.joint(j)));
-            let problem = build_problem(
-                &island,
-                constraints,
-                |i| island.is_anchored(i),
-                tol,
-                measurements,
-                store,
-            )?;
-            (problem, issue)
-        };
-        result.contact_only = false;
-        if result.compression_issue.is_none() {
-            result.compression_issue = issue;
+            let problem = problem.as_mut().expect("component problem created");
+            problem.load = load;
+            let certificate = crate::equilibrium::certify_input_with_workspace(problem, workspace)
+                .map_err(|error| {
+                    if horizontal == DVec2::ZERO {
+                        error
+                    } else {
+                        Inconclusive(format!(
+                            "seeded X/Z acceleration [{:.6}, {:.6}] g: {error:#}",
+                            horizontal.x, horizontal.y,
+                        ))
+                        .into()
+                    }
+                })?;
+            result.contact_only = false;
+            if result.compression_issue.is_none() {
+                result.compression_issue = issue;
+            }
+            result.largest_equilibrium_component = result
+                .largest_equilibrium_component
+                .max(problem.size().bodies);
+            result.certificate.solver.merge(&certificate.solver);
+            loaded_joints = loaded_joints.max(certificate.loaded_joints);
+            result.certificate.max_utilisation = result
+                .certificate
+                .max_utilisation
+                .max(certificate.max_utilisation);
         }
-        result.largest_equilibrium_component = result
-            .largest_equilibrium_component
-            .max(problem.size().bodies);
-        // Compression-only islands never need a copied joint list, either.
-        let certificate = crate::equilibrium::certify_input_with_workspace(&problem, workspace)?;
-        result.certificate.solver.merge(&certificate.solver);
-        result.certificate.loaded_joints += certificate.loaded_joints;
-        result.certificate.max_utilisation = result
-            .certificate
-            .max_utilisation
-            .max(certificate.max_utilisation);
+        result.certificate.loaded_joints += loaded_joints;
     }
     Ok(result)
 }
@@ -851,6 +1006,7 @@ pub fn compression_issue(
         tol,
         measurements,
         &mut MemoryValidationState::default(),
+        StaticLoad::GRAVITY,
     )
 }
 
@@ -859,15 +1015,16 @@ fn compression_issue_input(
     tol: StaticTolerances,
     measurements: &crate::physical::ConnectionMeasurements,
     state: &mut dyn ValidationState,
+    load: StaticLoad,
 ) -> Result<Option<CompressionIssue>> {
     // Both paths construct nonnegative reactions and check the same force/moment
     // tolerances. Prefer a direct centred reaction on a real bearing patch;
     // corner-only triangulation can needlessly tip the next supporting piece.
-    let preferred = compression_issue_with_strategy(input, tol, measurements, state, true)?;
+    let preferred = compression_issue_with_strategy(input, tol, measurements, state, load, true)?;
     if preferred.is_none() {
         return Ok(None);
     }
-    if compression_issue_with_strategy(input, tol, measurements, state, false)?.is_none() {
+    if compression_issue_with_strategy(input, tol, measurements, state, load, false)?.is_none() {
         Ok(None)
     } else {
         Ok(preferred)
@@ -883,6 +1040,7 @@ struct CompressionLoads<'a> {
     input: &'a dyn ValidationInput,
     origin: DVec3,
     measurements: &'a crate::physical::ConnectionMeasurements,
+    load: StaticLoad,
     pending: usize,
 }
 impl<'a> CompressionLoads<'a> {
@@ -891,12 +1049,14 @@ impl<'a> CompressionLoads<'a> {
         state: &'a mut dyn ValidationState,
         origin: DVec3,
         measurements: &'a crate::physical::ConnectionMeasurements,
+        load: StaticLoad,
     ) -> Self {
         Self {
             state,
             input,
             origin,
             measurements,
+            load,
             pending: 0,
         }
     }
@@ -905,7 +1065,7 @@ impl<'a> CompressionLoads<'a> {
         let brick = self.input.body(i)?;
         let mass = self.measurements.mass_kg(&brick.part)?;
         let center = crate::physical::to_meters(brick.bounds.center() - self.origin);
-        let moment = DVec2::new(center.x, center.z) * mass;
+        let moment = self.load.project(center) * mass;
         if !(mass * crate::physical::GRAVITY_M_S2).is_finite() || !moment.is_finite() {
             return Err(crate::equilibrium::Inconclusive(
                 "compression load initialization overflowed".into(),
@@ -979,9 +1139,10 @@ fn compression_issue_with_strategy(
     tol: StaticTolerances,
     measurements: &crate::physical::ConnectionMeasurements,
     state: &mut dyn ValidationState,
+    load: StaticLoad,
     centered: bool,
 ) -> Result<Option<CompressionIssue>> {
-    use crate::physical::{GRAVITY_M_S2, to_meters};
+    use crate::physical::{SCALE, to_meters};
     ensure!(
         !input.is_empty(),
         "Compression analysis needs at least one brick"
@@ -1044,7 +1205,8 @@ fn compression_issue_with_strategy(
         ));
     }
     let origin = input.body(0)?.bounds.center();
-    let mut loads = CompressionLoads::new(input, state, origin, measurements);
+    let mut loads = CompressionLoads::new(input, state, origin, measurements, load);
+    let project = |p| load.project(to_meters(p - origin));
     let mut after = None;
     let mut processed = 0;
     loop {
@@ -1077,8 +1239,7 @@ fn compression_issue_with_strategy(
             let mut patches = Vec::new();
             if brick.bounds.min.y.abs() <= tol.position_brick_units {
                 for point in ground_support_points(&brick) {
-                    let p = to_meters(point - origin);
-                    supports.push((DVec2::new(p.x, p.z), None));
+                    supports.push((project(point), None));
                 }
             } else {
                 for candidate in input.query(brick.bounds.expanded(tol.position_brick_units))? {
@@ -1102,42 +1263,35 @@ fn compression_issue_with_strategy(
                             {
                                 continue;
                             }
-                            let a = to_meters(lo - origin);
-                            let b = to_meters(hi - origin);
+                            let a = project(DVec3::new(lo.x, foot.min.y, lo.z));
+                            let b = project(DVec3::new(hi.x, foot.min.y, hi.z));
                             if supports.len() + 4 > MAX_COMPRESSION_SUPPORT_POINTS {
                                 return Err(working_state::unavailable(
                                     "compression per-body bearing workspace budget exceeded",
                                 ));
                             }
-                            patches.push((DVec2::new(a.x, a.z), DVec2::new(b.x, b.z), j));
+                            patches.push((a, b, j));
                             for (x, z) in [(lo.x, lo.z), (hi.x, lo.z), (hi.x, hi.z), (lo.x, hi.z)] {
-                                let p = to_meters(DVec3::new(x, foot.min.y, z) - origin);
-                                supports.push((DVec2::new(p.x, p.z), Some(j)));
+                                supports.push((project(DVec3::new(x, foot.min.y, z)), Some(j)));
                             }
                         }
                     }
                 }
             }
             let hull = convex_hull(supports.iter().map(|(point, _)| *point).collect());
+            let world_point = |p| {
+                let y = brick.bounds.min.y;
+                let p = load.at_height(p, (y - origin.y) * SCALE.y);
+                DVec3::new(origin.x + p.x / SCALE.x, y, origin.z + p.y / SCALE.z)
+            };
             let issue = |reason: &str| CompressionIssue {
                 brick_id: brick.id,
                 part: brick.part.clone(),
                 reason: reason.into(),
-                loaded_center_world: DVec3::new(
-                    origin.x + center.x / 0.008,
-                    brick.bounds.min.y,
-                    origin.z + center.y / 0.008,
-                ),
+                loaded_center_world: world_point(center),
                 support_polygon_world: hull
                     .iter()
-                    .map(|p| {
-                        crate::coordinates::public(DVec3::new(
-                            origin.x + p.x / 0.008,
-                            brick.bounds.min.y,
-                            origin.z + p.y / 0.008,
-                        ))
-                        .to_array()
-                    })
+                    .map(|p| crate::coordinates::public(world_point(*p)).to_array())
                     .collect(),
             };
             if hull.len() < 3 {
@@ -1180,7 +1334,7 @@ fn compression_issue_with_strategy(
                     .map(|(p, w)| *p * (w / sum))
                     .sum::<DVec2>()
                     - center;
-                if residual.length() * mass * GRAVITY_M_S2 > tol.torque_newton_meters {
+                if load.moment_error(residual, mass) > tol.torque_newton_meters {
                     continue;
                 }
                 reactions = Some(
@@ -1285,6 +1439,34 @@ mod tests {
             model: None,
         }
     }
+
+    #[test]
+    fn seeded_loads_distinguish_marginal_balance_from_stable_support() {
+        let mut demo = Demo::new();
+        demo.add("3005", 4, 0., 0., 0.);
+        demo.add("3003", 4, 0., 1., 0.);
+        let mut marginal = scene(demo);
+        validate_static(&mut marginal.clone()).unwrap();
+        let error = validate_publication(&mut marginal, Default::default(), &Default::default())
+            .unwrap_err();
+        assert!(error.downcast_ref::<Inconclusive>().is_some(), "{error:#}");
+        assert!(
+            error.to_string().contains("seeded X/Z acceleration"),
+            "{error:#}"
+        );
+
+        let mut demo = Demo::new();
+        demo.add("3003", 4, 0., 0., 0.);
+        demo.add("3003", 4, 0., 1., 0.);
+        let report =
+            validate_publication(&mut scene(demo), Default::default(), &Default::default())
+                .unwrap();
+        assert_eq!(report.joint_strength_required, Some(false));
+        let loads = report.seeded_loads.unwrap();
+        assert_eq!(loads.samples, 30);
+        assert!((1..30).contains(&loads.extreme_cases));
+        assert_eq!(loads.required_traction_ratio, 0.01);
+    }
     #[test]
     fn missing_compression_queue_and_load_markers_are_inconclusive() {
         let mut demo = Demo::new();
@@ -1303,6 +1485,7 @@ mod tests {
                 Default::default(),
                 &Default::default(),
                 &mut state,
+                StaticLoad::GRAVITY,
             )
             .unwrap_err();
             assert!(
@@ -1375,7 +1558,8 @@ mod tests {
                 Default::default(),
                 &measurements,
                 &mut MemoryValidationState::default(),
-                false
+                StaticLoad::GRAVITY,
+                false,
             )
             .unwrap()
             .is_some()
@@ -1620,6 +1804,7 @@ mod tests {
             &mut state,
             demo.bricks[0].bounds.center(),
             &measurements,
+            StaticLoad::GRAVITY,
         );
         let mass = measurements.mass_kg("3005.dat").unwrap();
         for i in (0..demo.bricks.len()).rev() {

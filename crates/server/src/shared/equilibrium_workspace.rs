@@ -267,6 +267,7 @@ mod tests {
             masses: vec![0.001; 8],
             force_tolerance: 1e-6,
             torque_tolerance: 1e-8,
+            load: Default::default(),
         };
         let options = PartitionOptions {
             core_bodies: 1,

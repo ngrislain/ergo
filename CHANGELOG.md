@@ -4,6 +4,10 @@
 
 - Answer MCP `ping` requests during tool calls while the request queue has room.
 - Use the standard five-minute HTTP deadline for workspace manifest and page reads.
+- Require fixed-pose equilibrium under gravity and the seeded 0.01 g lateral
+  profile before publication. Local preflight uses the same load profile.
+- Reuse the native validation workspace across load cases and avoid redundant
+  spatial reads in sparse neighbourhoods.
 
 ## [v0.6.0] — 2026-12-03
 

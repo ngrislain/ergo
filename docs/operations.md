@@ -186,13 +186,16 @@ cargo build --release --locked -p ergo-world --example validate_native
 
 Read `stability_report.stability_components` and
 `stability_report.largest_equilibrium_component`. The latter counts bodies in the
-largest general solve, not total bodies retained by the caller. The 27,833-piece
-castle cache passed with 3,626 islands and no general solves. It already passed
-compression before partitioning; a local whole-process comparison did **not** show
+largest general solve, not total bodies retained by the caller. A historical
+gravity-only run of the 27,833-piece castle cache passed with 3,626 islands and no
+general solves. It already passed compression before partitioning; a local
+whole-process comparison did **not** show
 lower peak RSS for this input. Do not present island partitioning as demonstrated
 end-to-end castle memory savings: setup/materialization, the spatial index and
 the caller's scene remain resident. These are read-only local diagnostics, not
-accepted publication receipts.
+accepted publication receipts. The current command checks gravity and the
+seeded lateral loads on the supplied scene and local library. Its result cannot
+account for unseen neighbouring constructions or the current shared revision.
 
 ## GitHub releases
 

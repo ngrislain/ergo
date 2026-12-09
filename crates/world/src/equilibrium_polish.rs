@@ -75,10 +75,11 @@ impl Operator<'_, '_> {
                 }
             }
         }
+        let direction = self.problem.load.reaction_direction();
         let mut normal = |body: usize, point: DVec3| {
-            let m = self.lever(body, point).cross(DVec3::Y);
-            diagonal[body * 6 + 1] += 1.;
+            let m = self.lever(body, point).cross(direction);
             for k in 0..3 {
+                diagonal[body * 6 + k] += direction[k] * direction[k];
                 diagonal[body * 6 + 3 + k] += m[k] * m[k];
             }
         };
@@ -107,6 +108,7 @@ impl Operator<'_, '_> {
     /// B times dimensionless reactions (force / weight, moment / weight-stud).
     fn apply(&self, x: &[f64], rows: &mut [f64]) {
         rows.fill(0.);
+        let direction = self.problem.load.reaction_direction();
         for (j, spec) in self.problem.joints.iter().enumerate() {
             let (f, m) = wrench(x, self.layout, j);
             for (body, sign) in [(self.index[&spec.a], -1.), (self.index[&spec.b], 1.)] {
@@ -120,13 +122,13 @@ impl Operator<'_, '_> {
         }
         for (i, c) in self.problem.contacts.iter().enumerate() {
             for (k, point) in Self::points(c.patch).into_iter().enumerate() {
-                let f = DVec3::Y * x[self.layout.contact + i * 4 + k];
+                let f = direction * x[self.layout.contact + i * 4 + k];
                 Self::add(rows, c.lower, -f, -self.lever(c.lower, point).cross(f));
                 Self::add(rows, c.upper, f, self.lever(c.upper, point).cross(f));
             }
         }
         for (i, &(body, point)) in self.problem.supports.iter().enumerate() {
-            let f = DVec3::Y * x[self.layout.support + i];
+            let f = direction * x[self.layout.support + i];
             Self::add(rows, body, f, self.lever(body, point).cross(f));
         }
         for (i, &body) in self.problem.anchored.iter().enumerate() {
@@ -155,9 +157,10 @@ impl Operator<'_, '_> {
                 x[j * 6 + 3 + k] = m[k];
             }
         }
+        let direction = self.problem.load.reaction_direction();
         let normal = |body: usize, point: DVec3| {
-            Self::vector(rows, body, 0).y
-                + Self::vector(rows, body, 3).dot(self.lever(body, point).cross(DVec3::Y))
+            Self::vector(rows, body, 0).dot(direction)
+                + Self::vector(rows, body, 3).dot(self.lever(body, point).cross(direction))
         };
         for (i, c) in self.problem.contacts.iter().enumerate() {
             for (k, point) in Self::points(c.patch).into_iter().enumerate() {
@@ -247,6 +250,7 @@ pub(super) fn correct_workspace<W: ReactionWrite + ?Sized>(
         masses,
         force_tolerance: input.tolerances().0,
         torque_tolerance: input.tolerances().1,
+        load: input.load(),
     };
     correct_numeric_workspace(&problem, layout, witness)
 }
@@ -317,13 +321,10 @@ fn correct_numeric_workspace<W: ReactionWrite + ?Sized>(
         }
         op.apply(&scratch, &mut residual);
         for (body, &mass) in problem.masses.iter().enumerate() {
-            for k in 0..6 {
-                let target = if k == 1 {
-                    mass * crate::physical::GRAVITY_M_S2 / force
-                } else {
-                    0.
-                };
-                residual[body * 6 + k] = target - residual[body * 6 + k];
+            let target = -problem.load.body_force(mass) / force;
+            for k in 0..3 {
+                residual[body * 6 + k] = target[k] - residual[body * 6 + k];
+                residual[body * 6 + 3 + k] = -residual[body * 6 + 3 + k];
             }
         }
         op.diagonal(&mut diagonal);
@@ -413,6 +414,7 @@ mod tests {
             masses: vec![0.001; 2],
             force_tolerance: 1e-6,
             torque_tolerance: 1e-8,
+            load: StaticLoad::with_horizontal_g(DVec2::new(0.004, 0.006)),
         };
         let layout = Layout::of(&problem);
         let op = Operator {
@@ -468,6 +470,7 @@ mod tests {
             masses: vec![0.001; 2],
             force_tolerance: 1e-6,
             torque_tolerance: 1e-8,
+            load: StaticLoad::GRAVITY,
         };
         let p = make(&joints);
         let layout = Layout::of(&p);

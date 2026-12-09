@@ -1,4 +1,5 @@
 use super::*;
+use ergo_world::validation;
 
 #[tokio::test]
 async fn locate_finds_nearby_and_distant_pieces_without_exceeding_the_search_box() {
@@ -41,6 +42,62 @@ fn query(values: &[(&str, String)]) -> String {
     url::form_urlencoded::Serializer::new(String::new())
         .extend_pairs(values.iter().map(|(k, v)| (*k, v.as_str())))
         .finish()
+}
+
+#[tokio::test]
+async fn sparse_edit_cannot_publish_a_stack_that_fails_only_the_seeded_loads() {
+    let service = service();
+    let mut demo = ergo_world::demo::Demo::new();
+    demo.add("3005", 4, 0., 0., 0.);
+    demo.add("3005", 4, 1., 0., 0.);
+    demo.add("3005", 4, 0., 0., 1.);
+    demo.add("3005", 4, 1., 0., 1.);
+    demo.add("3003", 4, 0., 1., 0.);
+    let mut source = scene(0.);
+    source.bricks = demo.bricks;
+    source.meshes = demo.meshes;
+    let (head, imported) = seeded(&service, source.clone()).await;
+    let (app, headers) = http(&service);
+    let root = format!(
+        "/api/shared-worlds/{}/assemblies/{}/workspace",
+        head.id, imported.assembly
+    );
+    let (status, page) = json(
+        &app,
+        "GET",
+        &format!("{root}/pages?limit=5"),
+        &headers,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    let versions = serde_json::from_value(page["versions"].clone()).unwrap();
+    let mut marginal = source.clone();
+    marginal.bricks.retain(|b| matches!(b.id, 1 | 5));
+    let delta = ergo_world::authoring::Delta::between(&source, &marginal, &versions).unwrap();
+    validation::validate_static(&mut marginal.clone()).unwrap();
+    let local_error =
+        validation::validate_publication(&mut marginal, Default::default(), &Default::default())
+            .unwrap_err();
+    let (status, result) = json(
+        &app,
+        "PATCH",
+        &root,
+        &headers,
+        Some(serde_json::json!({"base":imported.accepted.revision,"delta":delta})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{result}");
+    assert_eq!(result["published"], false);
+    assert_eq!(result["validation_state"], "inconclusive");
+    let error = result["error"].as_str().unwrap();
+    assert!(error.contains("seeded X/Z acceleration"), "{error}");
+    assert!(local_error.to_string().contains("seeded X/Z acceleration"));
+    let (_, manifest) = json(&app, "GET", &root, &headers, None).await;
+    assert_eq!(
+        manifest["base_revision"],
+        imported.accepted.revision.as_str()
+    );
 }
 
 #[tokio::test]
@@ -235,7 +292,9 @@ async fn spatial_pages_deduplicate_boundary_replicas_and_scope_the_cursor() {
 #[tokio::test]
 async fn sparse_edits_keep_unloaded_members_and_reject_stale_or_missing_versions() {
     let service = service();
-    let source = scene(10.);
+    let mut source = scene(10.);
+    let upper_offset = source.bricks[0].position - source.bricks[1].position + glam::DVec3::Y;
+    source.bricks[1].translated(upper_offset);
     let (head, imported) = seeded(&service, source.clone()).await;
     let (app, headers) = http(&service);
     let root = format!(
@@ -252,10 +311,34 @@ async fn sparse_edits_keep_unloaded_members_and_reject_stale_or_missing_versions
     .await;
     let mut before = source.clone();
     before.bricks.truncate(1);
+    let versions = serde_json::from_value(page["versions"].clone()).unwrap();
+    let mut unsupported = before.clone();
+    unsupported.bricks[0].translated(glam::DVec3::X * 10.);
+    let delta = ergo_world::authoring::Delta::between(&before, &unsupported, &versions).unwrap();
+    let (status, rejection) = json(
+        &app,
+        "PATCH",
+        &root,
+        &headers,
+        Some(serde_json::json!({"base":imported.accepted.revision,"delta":delta})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{rejection}");
+    assert!(
+        rejection["error"]
+            .as_str()
+            .is_some_and(|text| text.contains("no ground support")),
+        "{rejection}"
+    );
+    let (_, manifest) = json(&app, "GET", &root, &headers, None).await;
+    assert_eq!(
+        manifest["base_revision"],
+        imported.accepted.revision.as_str()
+    );
+
     let mut after = before.clone();
     after.bricks[0].color = 14;
     after.bricks[0].rgb = ergo_world::color_rgb(14);
-    let versions = serde_json::from_value(page["versions"].clone()).unwrap();
     let delta = ergo_world::authoring::Delta::between(&before, &after, &versions).unwrap();
     let (status, result) = json(
         &app,
@@ -266,6 +349,9 @@ async fn sparse_edits_keep_unloaded_members_and_reject_stale_or_missing_versions
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{result}");
+    let seeded_loads = &result["accepted"]["audit"]["validation"]["seeded_loads"];
+    assert_eq!(seeded_loads["seed"], 42, "{result}");
+    assert_eq!(seeded_loads["samples"], 30);
     let accepted: ContentId = result["accepted"]["revision"]
         .as_str()
         .unwrap()

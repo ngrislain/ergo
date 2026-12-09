@@ -3,7 +3,7 @@
 //! One coupled convex problem per supplied island: static validation first splits
 //! independent contact/joint components and calls this solver only for islands
 //! without a constructive compression proof. Every body balances gravity through
-//! joint wrenches, nonnegative frictionless contact-patch forces, nonnegative
+//! joint wrenches, nonnegative load-directed contact-patch forces, nonnegative
 //! ground reactions and the reactions of anchored bricks. Unlike a spanning
 //! tree, load loops (a chain held at both ends, a pinned truss) share their
 //! loads. Constraints per joint:
@@ -21,7 +21,7 @@
 use crate::{Brick, JointKind, JointSpec};
 use anyhow::{Context, Result, ensure};
 use clarabel::{algebra::CscMatrix, solver::*};
-use glam::DVec3;
+use glam::{DVec2, DVec3};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -101,13 +101,55 @@ pub struct Certificate {
     pub solver: SolverStats,
 }
 
-/// A frictionless contact between two axis-aligned bodies: a horizontal patch
-/// in construction units, with `upper` resting on `lower`.
+/// A horizontal contact patch in construction units, with `upper` resting on
+/// `lower`. The load case defines which compressive reactions it can carry.
 #[derive(Clone, Copy)]
 pub struct Contact {
     pub lower: usize,
     pub upper: usize,
     pub patch: crate::Aabb,
+}
+
+/// Uniform effective acceleration, with vertical component fixed to gravity.
+/// Bearing reactions oppose that acceleration, proportional to their
+/// nonnegative normal load. Lateral cases therefore require traction.
+#[derive(Clone, Copy, Default)]
+pub struct StaticLoad {
+    horizontal_g: DVec2,
+}
+
+impl StaticLoad {
+    pub(crate) const GRAVITY: Self = Self {
+        horizontal_g: DVec2::ZERO,
+    };
+
+    pub(crate) fn with_horizontal_g(horizontal_g: DVec2) -> Self {
+        debug_assert!(horizontal_g.length() <= crate::shake::PEAK_ACCELERATION_G);
+        Self { horizontal_g }
+    }
+
+    fn reaction_direction(self) -> DVec3 {
+        DVec3::new(-self.horizontal_g.x, 1., -self.horizontal_g.y)
+    }
+
+    fn body_force(self, kg: f64) -> DVec3 {
+        -self.reaction_direction() * (kg * crate::physical::GRAVITY_M_S2)
+    }
+
+    /// The intersection of the force's line of action with the y=0 plane.
+    pub(crate) fn project(self, metric_point: DVec3) -> DVec2 {
+        DVec2::new(metric_point.x, metric_point.z) + self.horizontal_g * metric_point.y
+    }
+
+    pub(crate) fn at_height(self, projected: DVec2, metric_y: f64) -> DVec2 {
+        projected - self.horizontal_g * metric_y
+    }
+
+    pub(crate) fn moment_error(self, delta: DVec2, kg: f64) -> f64 {
+        DVec3::new(delta.x, 0., delta.y)
+            .cross(self.body_force(kg))
+            .length()
+    }
 }
 
 /// Borrowed bodies of a full scene or one island. Indices preserve original
@@ -163,6 +205,8 @@ pub struct Problem<'a> {
     pub masses: Vec<f64>,
     pub force_tolerance: f64,
     pub torque_tolerance: f64,
+    /// Effective acceleration and the associated bearing reaction direction.
+    pub load: StaticLoad,
 }
 
 #[derive(Clone, Copy)]
@@ -305,7 +349,7 @@ fn solve_local(
     weights: Option<&[f64]>,
     force_unit: f64,
 ) -> Result<(SolverStatus, Vec<f64>, Layout)> {
-    use crate::physical::{GRAVITY_M_S2, to_meters};
+    use crate::physical::to_meters;
     let n = problem.bricks.len();
     let layout = Layout::of(problem);
     let torque_unit = force_unit * 0.008;
@@ -316,7 +360,7 @@ fn solve_local(
     let mut equations: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n * 6];
     let mut rhs = vec![0.0; n * 6];
     for (i, brick) in problem.bricks.iter().enumerate() {
-        let weight = DVec3::NEG_Y * problem.masses[i] * GRAVITY_M_S2;
+        let weight = problem.load.body_force(problem.masses[i]);
         let moment = at(i, brick.bounds.center()).cross(weight);
         for k in 0..3 {
             rhs[i * 6 + k] = -weight[k];
@@ -356,6 +400,7 @@ fn solve_local(
             }
         }
     }
+    let direction = problem.load.reaction_direction();
     for (k, contact) in problem.contacts.iter().enumerate() {
         let p = contact.patch;
         for (corner, (x, z)) in [
@@ -369,8 +414,15 @@ fn solve_local(
         {
             let point = DVec3::new(x, p.min.y, z);
             let column = layout.contact + k * 4 + corner;
-            add_force(&mut equations, contact.upper, point, column, DVec3::Y, 1.0);
-            add_force(&mut equations, contact.lower, point, column, DVec3::Y, -1.0);
+            add_force(&mut equations, contact.upper, point, column, direction, 1.0);
+            add_force(
+                &mut equations,
+                contact.lower,
+                point,
+                column,
+                direction,
+                -1.0,
+            );
         }
     }
     for (s, &(body, point)) in problem.supports.iter().enumerate() {
@@ -379,7 +431,7 @@ fn solve_local(
             body,
             point,
             layout.support + s,
-            DVec3::Y,
+            direction,
             1.0,
         );
     }
@@ -896,7 +948,7 @@ fn diagnose(problem: &Problem) -> anyhow::Error {
             SolverStatus::PrimalInfeasible | SolverStatus::AlmostPrimalInfeasible
         ) {
             anyhow::anyhow!(
-                "Construction is not static: no ground support, contact or joint arrangement can balance gravity ({status:?})"
+                "Construction is not static: no ground support, contact or joint arrangement can balance the load ({status:?})"
             )
         } else {
             Inconclusive(format!(
@@ -985,6 +1037,7 @@ mod tests {
             masses: vec![0.001; bricks.len()],
             force_tolerance: 1e-6,
             torque_tolerance: 1e-8,
+            load: StaticLoad::GRAVITY,
         }
     }
 
@@ -1235,6 +1288,7 @@ mod tests {
             masses: vec![0.01, 0.01, 0.1],
             force_tolerance: 1e-6,
             torque_tolerance: 1e-8,
+            load: StaticLoad::with_horizontal_g(DVec2::new(0.006, -0.004)),
         };
         certify(&p).unwrap();
         let certificate = certify_partitioned(

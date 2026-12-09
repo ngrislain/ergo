@@ -2990,14 +2990,13 @@ async fn cross_assembly_joints_track_both_ends_and_prevent_dangling_deletions() 
         .unwrap();
     let a = first.pieces[&1].clone();
     let b = second.pieces[&1].clone();
-    let before = service
-        .prepare(
-            &head.id,
-            "alice",
-            edit(&service, &head, &a, glam::DVec3::X).await,
-        )
-        .await
-        .unwrap();
+    // Prepare a physical no-op so this exercises the dependency conflict even
+    // though shifting the lower brick would put the upper one on a tipping edge.
+    let mut recolor = edit(&service, &head, &a, glam::DVec3::ZERO).await;
+    let geometry = recolor.pieces[0].geometry.as_mut().unwrap();
+    geometry.color = 14;
+    geometry.rgb = Some(ergo_world::color_rgb(14));
+    let before = service.prepare(&head.id, "alice", recolor).await.unwrap();
     let input = joints::JointInput {
         a: a.clone(),
         b: b.clone(),

@@ -21,6 +21,10 @@ pub trait ProblemInput {
     }
     fn size(&self) -> ProblemSize;
     fn tolerances(&self) -> (f64, f64);
+    /// The load case shared by the kernel, correction and witness verifier.
+    fn load(&self) -> StaticLoad {
+        StaticLoad::GRAVITY
+    }
     fn body(&self, i: usize) -> Result<Cow<'_, Brick>>;
     fn body_index(&self, id: u32) -> Result<Option<usize>>;
     fn mass(&self, i: usize) -> Result<f64>;
@@ -48,6 +52,9 @@ impl ProblemInput for Problem<'_> {
     }
     fn tolerances(&self) -> (f64, f64) {
         (self.force_tolerance, self.torque_tolerance)
+    }
+    fn load(&self) -> StaticLoad {
+        self.load
     }
     fn body(&self, i: usize) -> Result<Cow<'_, Brick>> {
         ensure!(i < self.bricks.len(), "Equilibrium body is absent");
@@ -90,6 +97,7 @@ pub struct StoredProblem {
     state: Box<dyn ValidationState>,
     size: ProblemSize,
     tolerances: (f64, f64),
+    pub(crate) load: StaticLoad,
 }
 impl StoredProblem {
     pub fn new(state: Box<dyn ValidationState>, force: f64, torque: f64) -> Self {
@@ -97,6 +105,7 @@ impl StoredProblem {
             state,
             size: ProblemSize::default(),
             tolerances: (force, torque),
+            load: StaticLoad::GRAVITY,
         }
     }
     pub fn push_body(&mut self, brick: Brick, mass: f64) -> Result<()> {
@@ -158,6 +167,9 @@ impl ProblemInput for StoredProblem {
     }
     fn tolerances(&self) -> (f64, f64) {
         self.tolerances
+    }
+    fn load(&self) -> StaticLoad {
+        self.load
     }
     fn body(&self, i: usize) -> Result<Cow<'_, Brick>> {
         match required(self.state.as_ref(), &key(0, &[i]))? {
@@ -241,6 +253,7 @@ pub(super) struct LocalInput {
     pub anchors: Vec<usize>,
     pub masses: Vec<f64>,
     pub tolerances: (f64, f64),
+    pub load: StaticLoad,
 }
 impl LocalInput {
     pub fn problem(&self) -> Problem<'_> {
@@ -253,6 +266,7 @@ impl LocalInput {
             masses: self.masses.clone(),
             force_tolerance: self.tolerances.0,
             torque_tolerance: self.tolerances.1,
+            load: self.load,
         }
     }
 }
@@ -310,5 +324,6 @@ pub(super) fn materialize(
             .map(|&i| problem.mass(i))
             .collect::<Result<_>>()?,
         tolerances: problem.tolerances(),
+        load: problem.load(),
     })
 }

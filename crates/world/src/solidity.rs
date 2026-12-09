@@ -110,10 +110,10 @@ pub struct SmallEarthquake {
 impl Default for SmallEarthquake {
     fn default() -> Self {
         Self {
-            peak_acceleration_g: 0.01,
-            duration_s: 3.,
-            interval_s: 0.1,
-            seed: 42,
+            peak_acceleration_g: crate::shake::PEAK_ACCELERATION_G,
+            duration_s: f64::from(crate::shake::SAMPLES) * crate::shake::INTERVAL_S,
+            interval_s: crate::shake::INTERVAL_S,
+            seed: crate::shake::SEED,
             position_tolerance: 0.01,
             rotation_tolerance_radians: 0.01,
         }
@@ -146,23 +146,10 @@ impl SmallEarthquake {
         if time < 0. || time >= self.duration_s {
             return DVec3::ZERO;
         }
-        fn mixed(mut n: u64) -> f64 {
-            n = n.wrapping_add(0x9e3779b97f4a7c15);
-            n = (n ^ (n >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
-            n = (n ^ (n >> 27)).wrapping_mul(0x94d049bb133111eb);
-            ((n ^ (n >> 31)) >> 11) as f64 / (1u64 << 53) as f64
-        }
         let index = (time / self.interval_s).floor() as u64;
-        let phase = mixed(self.seed.wrapping_add(index.wrapping_mul(2))) * std::f64::consts::TAU;
-        let radius = mixed(
-            self.seed
-                .wrapping_add(index.wrapping_mul(2))
-                .wrapping_add(1),
-        )
-        .sqrt()
-            * self.peak_acceleration_g
-            * crate::physical::GRAVITY_M_S2;
-        DVec3::new(phase.cos() * radius, 0., phase.sin() * radius)
+        let horizontal =
+            crate::shake::horizontal_acceleration(self.seed, index, self.peak_acceleration_g);
+        DVec3::new(horizontal.x, 0., horizontal.y)
     }
 }
 

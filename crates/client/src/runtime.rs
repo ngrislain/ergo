@@ -234,7 +234,7 @@ impl LocalClientRuntime {
             return json!({"revision":self.revision,"brick_count":0,"publication_ready":false,"message":"Empty local working copy"});
         }
         let (mut scene, issue) = self.prepared();
-        let validation = ergo_world::validation::validate_static_with_measurements(
+        let validation = ergo_world::validation::validate_publication(
             &mut scene,
             Default::default(),
             &self.measurements,

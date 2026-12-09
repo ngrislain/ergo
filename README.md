@@ -55,9 +55,10 @@ detail; full geometry remains available for editing, picking and collisions.
 Large static regions cache merged exterior surfaces, removing internal faces and
 combining coplanar same-color quads. Idle navigator views stop resubmitting draws.
 
-The server owns authorization, static acceptance and persistence. Dynamic gravity,
-earthquake/drop tests, editing feedback and actual image rendering run locally in
-WASM. The native MCP process is a thin I/O/stdio bridge.
+The server owns authorization, fixed-pose acceptance under gravity and seeded
+lateral loads, and persistence. Dynamic gravity, earthquake/drop tests, editing
+feedback and rendering run locally in WASM. The native MCP process is an I/O/stdio
+bridge.
 
 <a id="install-the-mcp-client-from-github"></a>
 
@@ -178,10 +179,12 @@ fields are small display caches, independent of authored bricks and physics.
 
 Nominal geometry uses 8 mm stud pitch, 9.6 mm brick height and 3.2 mm plate height.
 The simulator uses sourced masses and SI gravity with box collision/inertia
-approximations. Every published construction needs a static equilibrium
-certificate: joints carry loads only within server-owned measured capacities or,
+approximations. Publication requires a [fixed-pose equilibrium
+certificate](docs/validation-gates.md#3-gravity-and-seeded-lateral-loads-must-balance)
+for gravity and a reproducible lateral load profile. Joints carry loads only
+within server-owned measured capacities or,
 for Technic and minifigure connectors, reviewed estimates labelled as such. Stud
-joints without a measurement carry no load. A contact-only gravity proof may use
+joints without a measurement carry no load. A contact-only certificate may use
 zero joint wrench, without assuming any clutch strength. Pieces can be posed at
 any angle about pins, axles, hinges, shoulders, wrists and hand grips, and a
 Technic chain settles into its hanging shape under `simulate_gravity`.

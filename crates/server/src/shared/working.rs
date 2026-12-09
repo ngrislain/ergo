@@ -743,8 +743,8 @@ impl Working {
             // book and the reviewed connector estimates; uploads claim none.
             let mut report = ergo_world::validation::validate_constraints_with_workspace(&input, &mut constraints, model.tolerances,&model.measurements,&mut workspace)?;
             report.physical_calibration = if report.joint_strength_required == Some(false) {
-                "Frozen model, sourced masses and nominal bounds; complete gravity-contact proof with zero joint wrench; no clutch capacity assumed; no simulation"
-            } else { "Frozen server-owned measurement/model version; complete affected dependency domain; equilibrium with measured or reviewed-estimate connector capacities; no simulation" }.into();
+                "Frozen model, sourced masses and nominal bounds; gravity and seeded lateral loads certified with zero joint wrench and disclosed bearing traction; no simulation"
+            } else { "Frozen server-owned measurement/model version; gravity and seeded lateral loads certified on the complete affected domain with measured or reviewed-estimate connector capacities and disclosed bearing traction; no simulation" }.into();
             Ok(report)
         }).await.map_err(anyhow::Error::from)??))
     }

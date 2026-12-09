@@ -227,8 +227,14 @@ impl Store {
             measurements.normalize_scene(&mut scene)?;
             let pairs:std::collections::HashSet<_>=scene.joints.iter().map(|j|(j.a.min(j.b),j.a.max(j.b))).collect();
             scene.joints.extend(ergo_world::constraints::inferred_joints(&scene.bricks).into_iter().filter(|j|!pairs.contains(&(j.a.min(j.b),j.a.max(j.b)))));
-            let mut validation = ergo_world::validation::validate_static_with_measurements(&mut scene,tolerances,&measurements)?;
-            validation.physical_calibration=if example {"Read-only fixture example: nominal metric dimensions and catalog masses; idealized unbreakable joints"}else if validation.joint_strength_required == Some(false) {"Sourced catalog masses and nominal bounds; gravity balanced by compression with zero joint wrench; no clutch capacity assumed"}else{"Nominal metric dimensions; sourced catalog masses; equilibrium with measured or reviewed-estimate connector capacities"}.into();
+            let mut validation = if example {
+                ergo_world::validation::validate_static_with_measurements(&mut scene,tolerances,&measurements)?
+            } else {
+                ergo_world::validation::validate_publication(&mut scene,tolerances,&measurements)?
+            };
+            if example {
+                validation.physical_calibration = "Read-only fixture example: nominal metric dimensions and catalog masses; idealized unbreakable joints".into();
+            }
             Ok((scene, validation))
         }).await??;
         let id = uuid::Uuid::new_v4().to_string();

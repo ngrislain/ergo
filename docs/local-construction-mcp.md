@@ -185,6 +185,13 @@ highlight moving pieces red. Neither test changes/publishes the working copy.
 as passing the stated model/tolerances; an idealized diagnostic pass is not a
 measured clutch-strength guarantee.
 
+`validate_construction` and `get_build_feedback` run the
+[publication load profile](validation-gates.md#3-gravity-and-seeded-lateral-loads-must-balance)
+on the local input. Its `seeded_loads` report describes fixed-pose equilibrium
+under gravity and lateral loading. A partial working view does not include the
+full server dependency domain; only the shared acceptance receipt confirms
+publication.
+
 The local example generator `scripts/build-world-models.py` records the small-shake
 result before `--publish` and withholds example publication unless gravity/shake
 survival and connector calibration pass. This additional recipe check does not
