@@ -198,14 +198,7 @@ impl Publisher {
             request = request.timeout(Duration::from_secs(30));
         }
         let endpoint = path.split('?').next().unwrap_or(path);
-        // Complete construction transfers, including a workspace commit, which
-        // uploads and validates a whole (possibly very large) assembly.
-        if (method == Method::GET
-            && ["/workspace", "/view", "/download", "/export"]
-                .iter()
-                .any(|suffix| endpoint.ends_with(suffix)))
-            || (method == Method::PATCH && endpoint.ends_with("/workspace"))
-        {
+        if uses_construction_timeout(&method, endpoint) {
             request = request.timeout(self.construction_timeout);
         }
         if let Some(token) = &self.token {
@@ -450,6 +443,14 @@ impl Publisher {
     }
 }
 
+fn uses_construction_timeout(method: &Method, endpoint: &str) -> bool {
+    (method == Method::GET
+        && ["/view", "/download", "/export"]
+            .iter()
+            .any(|suffix| endpoint.ends_with(suffix)))
+        || (method == Method::PATCH && endpoint.ends_with("/workspace"))
+}
+
 fn http_timeout(value: Option<&str>) -> Result<Duration> {
     let seconds = value.map(str::parse::<u64>).transpose()?.unwrap_or(300);
     ensure!(
@@ -466,6 +467,25 @@ fn construction_timeout(value: Option<&str>) -> Result<Duration> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn manifest_reads_use_the_ordinary_http_deadline() {
+        use reqwest::Method;
+
+        assert!(!super::uses_construction_timeout(
+            &Method::GET,
+            "/workspace"
+        ));
+        assert!(!super::uses_construction_timeout(
+            &Method::GET,
+            "/workspace/pages"
+        ));
+        assert!(super::uses_construction_timeout(
+            &Method::PATCH,
+            "/workspace"
+        ));
+        assert!(super::uses_construction_timeout(&Method::GET, "/export"));
+    }
+
     #[test]
     fn http_deadlines_are_explicit_and_bounded() {
         assert_eq!(super::http_timeout(None).unwrap().as_secs(), 300);

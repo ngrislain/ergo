@@ -537,10 +537,11 @@ cache. The previous completed scene/camera is retained for cancellation, error
 or radius fallback, including selection of a resident construction. Only a
 successfully decoded and partitioned full response replaces it.
 
-The MCP HTTP client also gives complete construction GETs (`workspace`, `view`,
-`download`, `export`) one hour by default. Other requests retain their five-minute default;
-an explicit `ERGO_MCP_HTTP_TIMEOUT_SECONDS` still overrides both. The existing
-outer tool deadline is one hour; the host should allow 3,900,000 ms (65 minutes).
+The MCP HTTP client gives complete construction GETs (`view`, `download`,
+`export`) and workspace PATCHes one hour by default. Workspace manifest and
+page reads use the ordinary five-minute default. An explicit
+`ERGO_MCP_HTTP_TIMEOUT_SECONDS` overrides both defaults. The outer tool deadline
+is one hour; the host should allow 3,900,000 ms (65 minutes).
 Basic-library background warming also has a one-hour deadline. Hosting-proxy request limits are separate:
 the client deadline does not alter them; exceptionally cold deployments can still
 need the operator warm-up below.

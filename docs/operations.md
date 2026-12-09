@@ -133,6 +133,14 @@ prove a publish already in progress failed. A missing finish event can also
 mean log loss or process termination. Reconcile with accepted history before
 retrying, and use a staging copy to reproduce a persistent stall.
 
+If a tool call times out and an open on the same bridge also waits, check the
+assembly over a separate authenticated HTTPS connection. Get the current
+`.../assemblies/{assembly}/workspace` manifest, then GET
+`.../workspace/pages?revision=CID&ids=%5B14387%5D` with its `base_revision`
+and the relevant local piece IDs. Use a short client deadline for these reads.
+An unchanged piece establishes its state at that accepted revision. Use the
+server trace to determine whether the original PATCH has finished.
+
 For the v0.5.35 paged-authoring transport/cache cutover, follow
 [paged authoring](paged-authoring.md#forward-migration). Deploy matching server,
 native and WASM first, stop clients, reconcile pending outcomes, and run the

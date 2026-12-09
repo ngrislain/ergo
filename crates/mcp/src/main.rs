@@ -431,6 +431,69 @@ fn launch(url: &str, headless: bool, attach: bool, profile: &FsPath) -> Result<B
     }
 }
 
+fn write_mcp_message(message: &Value) -> io::Result<()> {
+    let mut output = io::stdout().lock();
+    writeln!(output, "{message}")?;
+    output.flush()
+}
+
+fn read_mcp_requests(
+    mut input: impl BufRead,
+    requests: mpsc::SyncSender<Value>,
+    mut reply: impl FnMut(&Value) -> io::Result<()>,
+) -> Result<()> {
+    const MAX_REQUEST_BYTES: usize = 1_048_576;
+    let mut bytes = Vec::new();
+    loop {
+        bytes.clear();
+        let read = std::io::Read::take(&mut input, (MAX_REQUEST_BYTES + 1) as u64)
+            .read_until(b'\n', &mut bytes)?;
+        if read == 0 {
+            return Ok(());
+        }
+        ensure!(read <= MAX_REQUEST_BYTES, "MCP request exceeds 1 MiB");
+        let request: Value = match serde_json::from_slice(&bytes) {
+            Ok(request) => request,
+            Err(_) => {
+                reply(
+                    &json!({"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Invalid JSON"}}),
+                )?;
+                continue;
+            }
+        };
+        let Some(id) = request.get("id") else {
+            continue;
+        };
+        if request["method"] == "ping" {
+            reply(&json!({"jsonrpc":"2.0","id":id,"result":{}}))?;
+        } else if requests.send(request).is_err() {
+            return Ok(());
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn mcp_ping_replies_before_queued_workspace_calls_are_processed() {
+    let input = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call"}
+{"jsonrpc":"2.0","id":2,"method":"ping"}
+{"jsonrpc":"2.0","id":3,"method":"tools/call"}
+"#;
+    let (tx, rx) = mpsc::sync_channel(2);
+    let mut replies = Vec::new();
+    read_mcp_requests(input.as_bytes(), tx, |reply| {
+        replies.push(reply.clone());
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(replies, [json!({"jsonrpc":"2.0","id":2,"result":{}})]);
+    let ids: Vec<_> = rx
+        .into_iter()
+        .map(|request| request["id"].clone())
+        .collect();
+    assert_eq!(ids, [json!(1), json!(3)]);
+}
+
 fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
     let mut path = None;
@@ -522,29 +585,14 @@ fn main() -> Result<()> {
         publish_token_file,
         world,
     }));
-    let input = io::stdin();
-    let mut input = input.lock();
-    let mut output = io::stdout().lock();
+    // Keep the transport responsive while WASM or publication is busy.
+    // Workspace calls still run in input order against a single binding.
+    let (request_tx, requests) = mpsc::sync_channel(8);
+    let input = std::thread::spawn(move || {
+        read_mcp_requests(io::stdin().lock(), request_tx, write_mcp_message)
+    });
     let mut initialized = false;
-    loop {
-        let mut bytes = Vec::new();
-        let read = std::io::Read::take(&mut input, 1_048_577).read_until(b'\n', &mut bytes)?;
-        if read == 0 {
-            break;
-        }
-        ensure!(read <= 1_048_576, "MCP request exceeds 1 MiB");
-        let request: Value = match serde_json::from_slice(&bytes) {
-            Ok(v) => v,
-            Err(_) => {
-                writeln!(
-                    output,
-                    "{}",
-                    json!({"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Invalid JSON"}})
-                )?;
-                output.flush()?;
-                continue;
-            }
-        };
+    for request in requests {
         let Some(id) = request.get("id") else {
             continue;
         };
@@ -562,7 +610,6 @@ fn main() -> Result<()> {
                     json!({"protocolVersion":version,"capabilities":{"tools":{"listChanged":false}},"serverInfo":{"name":"ergo-local-wasm-bridge","version":env!("CARGO_PKG_VERSION")},"instructions":format!("{} Coordinates are X east, Y north, Z height. Editing/rendering execute in WASM. {}",ergo_world::mcp::BUILDING_GUIDANCE,if shared_mode{"This is the common S3 world: accepted edits commit automatically with server validation and author attribution. Open an existing construction with open_shared_construction using assembly_id or position_world. The workspace file is only a cache; never treat local JSON edits as shared commits."}else{"Local development mode: publish_construction explicitly publishes through the configured API; only a confirmed result establishes publication."})}),
                 )
             }
-            "ping" => Ok(json!({})),
             _ if !initialized => Err((-32000, "Initialize first".into())),
             "tools/list" => Ok(tool_schemas(shared_mode)),
             "tools/call" => {
@@ -799,9 +846,8 @@ fn main() -> Result<()> {
                             h.pending.insert(job.id.clone(), tx);
                             h.queue.push_back(job);
                         }
-                        // A shared mutation includes publication and authoritative
-                        // read-back (up to 300s each), plus local WASM work. The
-                        // outer deadline must not cut off an accepted operation.
+                        // Allow time for local WASM work, publication and read-back.
+                        // An outer timeout does not settle the publication outcome.
                         let value = rx.recv_timeout(Duration::from_secs(3600));
                         if value.is_err() {
                             let mut h = bridge.hub.lock().unwrap();
@@ -872,15 +918,16 @@ fn main() -> Result<()> {
                 json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}})
             }
         };
-        writeln!(output, "{response}")?;
-        output.flush()?;
+        write_mcp_message(&response)?;
     }
     if let Startup::Ready(ready) = startup {
         let _ = ready.shutdown.send(());
         drop(ready.browser);
         let _ = runtime.block_on(ready.server);
     }
-    Ok(())
+    input
+        .join()
+        .map_err(|_| anyhow::anyhow!("MCP input reader panicked"))?
 }
 
 struct Options {

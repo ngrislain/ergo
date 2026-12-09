@@ -46,11 +46,43 @@ entry for set 1034).
   and `HTTP 502: Generic S3 error` on plain reads). Publishing 300 atomic
   figure edits is blocked until that endpoint is healthy.
 
+### 2026-11-26/27 session
+
+- Reconciled the first uncertain write: torso 14387 was read back at revision
+  `01a01075…` and was still `76382p4f`, so that earlier write never landed.
+- Total pieces at that revision: 27,835 (not 27,833).
+- Retried the single figure 14387 with `place_submodel` + `replace_ids:[14387]`,
+  using the document from `tmp/armed_torso.py 238 83.5 28.333333333333336`
+  (construct rotations converted metric→unit with `U[i][j]=R[i][j]·s_j/s_i`,
+  `s=(0.008,0.008,0.0096)`, as in `crates/world/src/constructs.rs`). The MCP call
+  produced no response for 1,800 s and was aborted by the client: this second
+  write is **also uncertain**. A follow-up `open_shared_construction` also hung.
+  Reconcile 14387 again before any retry.
+- The user approved arming all 300 figures with spear and shield (no archers).
+
+### 2026-11-27 read-back
+
+- At 00:39 CET, a separate HTTPS connection returned the public world head
+  and authenticated assembly manifest at `01a01075…`, the pending edit's base
+  revision. The manifest reported 27,835 pieces. An authenticated page pinned
+  to that revision returned piece 14387 as the original `76382p4f.dat` at
+  `[238, 83.5, 28.333333333333336]`. The second edit was not visible in accepted
+  state at that check.
+- The MCP bridge processes stdio requests serially, so an open on the same
+  bridge can wait behind the pending edit. The independent reads completed in
+  under 3 seconds each. Keep the pending journal while establishing whether
+  the server request finished. Use the `sparse_edit` trace and recheck the
+  latest accepted head before any retry.
+- At 00:48 CET, separate requests for the public config, public world head,
+  and authenticated assembly manifest each hit a 20-second client deadline.
+  These probes did not use the MCP bridge. The PATCH's terminal outcome was
+  still unverified.
+
 ## Next steps
 
-1. Reconcile the uncertain test write: read figure 14387 back at the opened
-   revision and check whether its torso was replaced; record the outcome before
-   any retry. Never blindly retry an uncertain shared write.
+1. Check the original PATCH's terminal outcome in the
+   [server `sparse_edit` trace](../docs/operations.md#build-and-verify). Once
+   settled, recheck figure 14387 at the latest accepted head before any retry.
 2. If the publication API is healthy, roll out in small self-supporting batches
    (load each batch's torso IDs, then one `place_submodel` per batch), watching
    each receipt.

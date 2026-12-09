@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+- Answer MCP `ping` requests during tool calls while the request queue has room.
+- Use the standard five-minute HTTP deadline for workspace manifest and page reads.
+
 ## [v0.6.0] — 2026-12-03
 
 ### Changed

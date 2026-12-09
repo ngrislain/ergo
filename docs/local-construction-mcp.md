@@ -109,8 +109,9 @@ removed. Paths already passed through `--workspace` need no working-copy migrati
 - `get_user_position` reads the caller's private last S3 camera/target and returns
   snapped integer-horizontal `ground_position_world` plus native `model_transform`
   for new standing models. Saved camera/target coordinates remain continuous.
-- `open_shared_construction` loads a complete authoritative assembly by ID or
-  bounded nearest-position lookup. Accepted edits update that same assembly.
+- `open_shared_construction` opens the authoritative assembly manifest by ID or
+  bounded nearest-position lookup. Load geometry with `read_construction_page`.
+  Accepted edits update that same assembly.
 - `get_edit_allowance` returns pacing capacity/refill and the authoring piece limit;
   god mode reports `unlimited:true`, `god_mode:true`, `authoring_piece_limit:null`.
 - MCP initialization, `get_catalog` discovery and its returned `building_guidance`
@@ -369,14 +370,17 @@ manifest; pages are loaded on demand at that revision. HEAD checks allow 30 seco
 they never grant offline access or authorize a commit. Browser regions use
 the separate [durable preparation checkpoints](loading-and-cache.md#durable-browser-loading-checkpoints).
 
-Ordinary HTTP requests default to 300 seconds; complete construction transfers
-(GET `workspace`, `view`, `download`, `export`, and the workspace PATCH that commits
-an assembly edit) default to 3,600 seconds. Explicit
+HTTP requests for workspace manifests and pages use the ordinary 300-second
+deadline. GET `view`, `download`, `export`, and the workspace PATCH that commits
+an assembly edit use a 3,600-second deadline. Explicit
 `ERGO_MCP_HTTP_TIMEOUT_SECONDS` accepts 1–3,600 and overrides both. A queued
 WASM/MCP job allows 3,600 seconds for local work and remote phases together.
-Configure the host MCP execution timeout to at least 3,900,000 ms. A timeout is not
-proof of rejection: reconcile the authoritative assembly/receipt before any new
-attempt. No publication request is automatically retried.
+Configure the host MCP execution timeout to at least 3,900,000 ms. The stdio
+reader can answer `ping` during a tool call while its eight-request queue has
+room. Workspace tools execute in input order. Use a separate HTTPS connection
+for manifest and piece read-back while a shared edit occupies the bridge.
+Confirm the original outcome before another mutation. The bridge never retries
+publication automatically.
 
 Native models are limited to 768KiB inline, imported text to128KiB. Local editing
 has no 5,000-piece cap; dynamics simulations remain limited to5,000 bodies.

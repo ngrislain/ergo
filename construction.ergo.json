@@ -1,0 +1,29 @@
+{
+  "construction": {
+    "fixed_bricks": [],
+    "format": "ergo-construction-1",
+    "geo": {
+      "arcseconds_per_block": 1.0,
+      "latitude": 48.8566,
+      "longitude": 2.3522
+    },
+    "ground": [],
+    "groups": [],
+    "joints": [],
+    "meshes": {},
+    "model": {
+      "definitions": {
+        "main.ldr": []
+      },
+      "format": "ergo-model-1",
+      "root": "main.ldr",
+      "schema": 2
+    },
+    "name": "Château de la Couronne — Vincennes",
+    "pieces": [],
+    "schema": 2
+  },
+  "format": "ergo-authoring-cache-1",
+  "partial": true,
+  "schema": 2
+}

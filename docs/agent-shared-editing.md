@@ -188,12 +188,14 @@ pieces outside the view are preserved by sparse edits. See the coordinated
 [paged-authoring/cache migration](paged-authoring.md); do not attach an old client
 to the new authoring protocol or delete a pending journal to force migration.
 
-Native publication HTTP requests default to 300 seconds. Bridges in v0.5.23 and
-later support `ERGO_MCP_HTTP_TIMEOUT_SECONDS` from 1–3600 for a diagnosed long
-operation; the server/proxy deadline
-and the enclosing MCP job deadline still apply. Increasing a timeout never retries
-a mutation. Transport errors include the HTTP method and preserve their cause;
-an unconfirmed result still requires authoritative reconciliation.
+Workspace manifest and page HTTP reads default to 300 seconds. Workspace PATCH
+and full construction transfers default to 3,600 seconds. Set
+`ERGO_MCP_HTTP_TIMEOUT_SECONDS` from 1–3,600 to override both for a diagnosed
+operation. The server, proxy, and enclosing MCP job deadlines still apply.
+Workspace calls run in order on a bridge. Use a separate HTTPS connection to
+check the accepted manifest and exact piece IDs while another tool is active.
+Transport errors include the HTTP method and preserve their cause. Confirm the
+original outcome before another mutation.
 
 Explicit full-assembly exports/materialization diagnostics warm member and piece records from the accepted snapshot
 in bounded 512-member pages with at most 64 reads in flight. The ordinary working
