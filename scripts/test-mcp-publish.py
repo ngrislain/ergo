@@ -117,16 +117,27 @@ def main():
             library_fixture.seed(directory / "store")
             process = subprocess.Popen([str(server_binary)], env=server_environment,
                                        cwd=directory, stdout=log, stderr=log)
-            for _ in range(100):
-                if process.poll() is not None:
-                    log.seek(0)
-                    raise AssertionError(log.read())
-                try:
-                    if http(url + "/api/config")[0] == 200:
-                        return process
-                except OSError:
+            try:
+                # The isolated server validates its built-in fixtures before listening.
+                deadline = time.monotonic() + 120
+                while process.poll() is None and time.monotonic() < deadline:
+                    try:
+                        if http(url + "/api/config")[0] == 200:
+                            return process
+                    except OSError:
+                        pass
                     time.sleep(0.1)
-            raise AssertionError("Publication test server did not start")
+                log.seek(0)
+                raise AssertionError("Publication test server did not start:\n" + log.read())
+            except BaseException:
+                if process.poll() is None:
+                    process.terminate()
+                    try:
+                        process.wait(timeout=10)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        process.wait()
+                raise
 
         def stop_server(process):
             process.send_signal(signal.SIGTERM)
@@ -181,8 +192,8 @@ def main():
             assert second["accepted_revision"] != receipt["accepted_revision"]
             accepted = second["accepted_revision"]
 
-            # An upright stack may use contact-only support in both cases. Floating
-            # geometry and hanging bonds still need real support/calibration.
+            # An upright stack may use contact-only support in both load cases.
+            # Floating bricks and unregistered attachments must be refused.
             stacked=mcp.call("place_brick",part="3003",color=4,min_corner=[10,0,1])
             assert stacked['structuredContent']['publication_ready'],stacked
             assert stacked['structuredContent']['stability_report']['joint_strength_required'] is False
@@ -203,7 +214,8 @@ def main():
                 assert rejected["isError"] and rejected["structuredContent"]["http_status"] == 422, rejected
                 assert rejected["structuredContent"]["publication_state"] == "rejected"
                 reason = rejected["structuredContent"]["server_response"]["error"]
-                assert ("ground support" in reason if corner[2] == 8 else "measured" in reason), reason
+                expected = "ground support" if corner[2] == 8 else "no registered connector fits"
+                assert expected in reason, reason
                 assert http(validation_url, token=tokens["alice"])[1]["revision"] == validation_world["revision"]
                 assert http(world_url, token=tokens["alice"])[1]["revision"] == accepted
                 assert not mcp.call("remove_bricks", ids=[2])["isError"]
@@ -255,7 +267,7 @@ def main():
             assert http(url + "/api/shared-worlds/allowance", token=tokens["charlie"])[1]["unlimited"] is True
             print("MCP publication passed: real WASM build, signed user delegation, new/existing-world "
                   "publication, accepted-revision geometry read-back, restart persistence, and "
-                  "rejection of unauthorized, floating, and uncalibrated constructions; shared editing, "
+                  "rejection of unauthorized, floating, and unregistered edits; shared editing, "
                   "persistent per-user pacing, and paid-plan bypass.")
         finally:
             if mcp is not None:
