@@ -4,7 +4,7 @@
     "ergo": {
       "type": "stdio",
       "command": "npm",
-      "args": ["exec", "--yes", "--ignore-scripts", "--", "@ngrislain/ergo-mcp@0.8.1", "--headless"],
+      "args": ["exec", "--yes", "--ignore-scripts", "--", "@ngrislain/ergo-mcp@0.9.0", "--headless"],
       "env": {"ERGO_PUBLISH_URL": "https://ergosandbox.com"}
     }
   }
