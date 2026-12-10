@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use ergo_transactions::{ContentId, OctreePath};
 use ergo_world::{
-    BlockCoord, Brick, GeoReference, JointSpec, SCHEMA_VERSION,
+    Aabb, BlockCoord, Brick, GeoReference, JointSpec, SCHEMA_VERSION,
     geometry::Mesh,
     groups::Group,
     physical::ConnectionMeasurements,
@@ -137,14 +137,25 @@ impl Geometry {
         }
     }
     pub fn brick(&self, id: u32, mesh: &Mesh) -> Result<Brick> {
+        self.brick_from_bounds(id, mesh.schema, &mesh.part, mesh.body_bounds, mesh.bounds)
+    }
+
+    /// Materialize a pose from a mesh's verified metadata without its vertices.
+    pub(super) fn brick_from_bounds(
+        &self,
+        id: u32,
+        schema: u32,
+        part: &str,
+        body_bounds: Aabb,
+        render_bounds: Aabb,
+    ) -> Result<Brick> {
         ensure!(
-            mesh.schema == SCHEMA_VERSION && mesh.part == self.part,
+            schema == SCHEMA_VERSION && part == self.part,
             "Geometry/mesh identity mismatch"
         );
         // Uploaded shared meshes are server-normalized by validate_export.
-        let body = mesh.body_bounds.transformed(self.transform, self.position);
-        let render = mesh
-            .bounds
+        let body = body_bounds.transformed(self.transform, self.position);
+        let render = render_bounds
             .transformed(self.transform, self.position)
             .union(body);
         let brick = Brick {

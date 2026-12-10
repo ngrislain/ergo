@@ -198,27 +198,23 @@ Speculation does not register dependencies, authorize an edit or replace pending
 values. Required reads still enforce all byte charges, absent/present predicates,
 permissions, external-joint closure and spatial-conflict protection. Failures of
 optional warming are cache misses, not permission to skip required records.
-Whole-assembly replacements share the accepted rule records rather than cloning
-them, and retain old piece identities rather than a second decoded piece inventory.
-They discover outside neighbours with one combined-bounds query, without first
-warming every member's spatial-reference path. This removes redundant speculative
-traversal; required membership, permissions and old/new dependency checks remain.
-Ordinary discovery waves with at least
-16 planned IDs can look
-ahead at up to 2,048 spatial paths through six cell-subdivision levels, skipping
-individual bounds spanning more than eight cells. First-page lookahead examines
-at most 256 independent prefixes / 4,096 rows with 64 concurrent reads and a
-five-second index deadline, then optionally warms bounded referenced values.
-Returned rows are hints only: their birth IDs can warm canonical piece lookups,
-but they never become observed membership or a validation domain. The ordinary
-queries still record their precise predicates, inspect pending edits, verify
-spatial references and charge every required value. No whole-cell predicate is
-substituted, and large/custom bounds fall back to the unchanged required query.
+The whole-member operator profile discovers outside neighbors with one
+combined-bounds query after reading the assembly members. Mutations use the
+ordinary discovery path for both their old and new dependency sets.
+Ordinary discovery groups up to 64 query boxes by their octree prefixes. It
+scans only subtrees intersecting a requested box and tests candidate references
+and bodies against those boxes. A subtree can be scanned as a whole only when
+one query box contains it, preserving the existing conflict scope. Discovery
+reuses 128-row transaction pages, block headers and presence checks from disk
+scratch during each pass. Page misses perform normal observed reads; staged
+changes get a new page cache. The previous pass's conflict predicates remain
+active until commit.
 Replacement logs identify preparation, old dependency discovery, staging,
 checking, publication and acceptance; periodic closure counts are diagnostics,
 not a receipt. A timeout must be reconciled before another mutation.
 The read-only `shared-profile-dependencies` operator command additionally reports
-phase timings on a pinned snapshot, with a bounded deadline and no staged edit;
+phase timings on a pinned snapshot, with a bounded deadline and no staged edit.
+With `--seed-local-id=ID` it profiles the ordinary sparse pre-edit traversal;
 see [the operations workflow](operations.md).
 
 The encoded read budget is enforced on the final operation, including the

@@ -84,8 +84,10 @@ The server does not load a whole world to discover an edit's dependencies:
    rule records.
 2. Discover the **old** closure by following explicit constraints, authoring-group
    relationships, and spatially touching body boxes. Spatial queries traverse only
-   covered octree prefixes and paged cell records. Load candidate identities and
-   meshes within the operation budget; use an in-memory octree per loaded cell.
+   covered octree prefixes and paged cell records. Batch frontier queries and
+   reuse observed pages in transaction-local disk scratch. Load candidate
+   identities and verify meshes within the operation budget; retain the mesh
+   bounds used by geometry checks.
 3. Stage piece changes and atomically maintain their authoritative records and
    all original/destination cell references. Update assembly-local mappings for
    deletion and validate changed rule references.
@@ -128,7 +130,7 @@ The byte budget covers application CBOR, not a complete allocator RSS bound.
 Index nodes, decoded structures, and serialization buffers have their own
 overhead. Adaptive local spatial pages select bounding references before loading
 piece geometry, and ordinary edits read per-piece rule rows. Immutable spatial
-references are cached by CID within the operation and charged once even when
+references are cached on disk by CID within the operation and charged once even when
 overlapping neighbor queries revisit them. Whole-rule replacements remain subject
 to the byte budget. Only current paged records are supported. There is no global
 counter coupling unrelated imports.

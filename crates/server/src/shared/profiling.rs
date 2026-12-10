@@ -47,11 +47,13 @@ impl SharedWorlds {
             "cache":self.repo(id)?.cache_stats()}),
         )
     }
+    /// Profile a read-only dependency walk for all members or one sparse edit seed.
     pub async fn profile_dependencies(
         &self,
         id: &str,
         assembly: &ContentId,
         seconds: u64,
+        seed: Option<u32>,
     ) -> SharedResult<serde_json::Value> {
         ensure!(
             (1..=1800).contains(&seconds),
@@ -71,6 +73,11 @@ impl SharedWorlds {
         let result = tokio::time::timeout(std::time::Duration::from_secs(seconds), async {
             let rules = ws.rules(assembly).await?;
             rules_ms = Some(started.elapsed().as_millis());
+            if let Some(local_id) = seed {
+                let id = rules.pieces.get(&local_id).context("Missing seed member")?;
+                ws.piece(id).await?.ok_or_else(SharedError::missing)?;
+                return ws.discover(&BTreeSet::from([id.clone()])).await;
+            }
             let seeds = rules.pieces.values().cloned().collect::<BTreeSet<_>>();
             ws.prefetch_pieces(seeds.iter().cloned().collect()).await;
             prefetch_ms = Some(started.elapsed().as_millis());
@@ -83,9 +90,9 @@ impl SharedWorlds {
             Err(_) => (false, true, None, None),
         };
         let report = serde_json::json!({"read_only":true,"published":false,"authoritative_validation":false,
-            "world":id,"assembly":assembly,"revision":revision,"complete":complete,"timed_out":timed_out,
+            "world":id,"assembly":assembly,"revision":revision,"seed_local_id":seed,"complete":complete,"timed_out":timed_out,
             "error":error,"affected_pieces":affected,"loaded_pieces":ws.pieces.len(),"loaded_cbor_bytes":ws.loaded_bytes,
-            "elapsed_milliseconds":started.elapsed().as_millis(),"rules_milliseconds":rules_ms,"prefetch_milliseconds":prefetch_ms,"discovery":ws.discovery_report(),"cache":repo.cache_stats(),"profile_piece_limit":limits.pieces,"profile_byte_limit":limits.bytes});
+            "elapsed_milliseconds":started.elapsed().as_millis(),"rules_milliseconds":rules_ms,"prefetch_milliseconds":prefetch_ms,"discovery":ws.discovery_report(),"scratch_bytes":ws.tx.spill_database_bytes().ok(),"cache":repo.cache_stats(),"profile_piece_limit":limits.pieces,"profile_byte_limit":limits.bytes});
         ws.tx.close().await?;
         snapshot.close().await?;
         Ok(report)

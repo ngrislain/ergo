@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Batch shared-edit dependency scans by spatial prefix, spill reusable pages and
+  references to local scratch, and retain only verified mesh bounds during
+  geometry checks. Dependency logs and the single-seed operator profile report
+  spatial page reuse and scratch usage.
+
 ## [v0.8.0] — 2026-12-09
 
 ### Added

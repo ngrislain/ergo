@@ -1012,7 +1012,7 @@ async fn dense_neighbor_queries_charge_immutable_spatial_rows_once() {
 }
 
 #[tokio::test]
-async fn spatial_lookahead_keeps_precise_empty_predicates_and_same_cell_independence() {
+async fn spatial_batches_keep_empty_predicates_and_same_cell_independence() {
     for (new_x, conflict) in [(50., false), (22., true)] {
         let service = service();
         let (head, _) = seeded(&service, scene(10.)).await;
@@ -1020,14 +1020,27 @@ async fn spatial_lookahead_keeps_precise_empty_predicates_and_same_cell_independ
             .working(&head.id, "alice", &head.revision)
             .await
             .unwrap();
-        let bounds = ergo_world::Aabb::new(
-            glam::DVec3::new(20., -0.2, 98.),
-            glam::DVec3::new(26., 2., 106.),
+        let bounds = [20., 76.].map(|x| {
+            ergo_world::Aabb::new(
+                glam::DVec3::new(x, -0.2, 98.),
+                glam::DVec3::new(x + 6., 2., 106.),
+            )
+        });
+        let mut pages = spatial::DiscoveryPages::new(&ws.tx).unwrap();
+        assert!(
+            ws.spatial_wave(&bounds, &mut pages)
+                .await
+                .unwrap()
+                .is_empty()
         );
-        let paths = spatial::neighbor_read_paths(&[bounds]).unwrap();
-        ws.tx.prefetch_read_paths(paths.clone()).await;
-        ws.tx.prefetch_read_pages(paths, 4096).await;
-        assert!(ws.neighbors(bounds).await.unwrap().is_empty());
+        assert!(
+            ws.spatial_wave(&bounds, &mut pages)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(pages.page_hits() > 0);
+        drop(pages);
         let mut addition = scene(new_x);
         addition.bricks.truncate(1);
         service
@@ -1063,11 +1076,59 @@ async fn spatial_lookahead_keeps_precise_empty_predicates_and_same_cell_independ
 }
 
 #[tokio::test]
+async fn spatial_batches_cross_blocks_reuse_pages_and_read_staged_changes() {
+    let service = service();
+    let mut source = scene(126.);
+    let mut demo = ergo_world::demo::Demo::new();
+    for x in [126., 128., 130., 146., 162.] {
+        demo.add("3003", 4, x, 0., 100.);
+    }
+    source.bricks = demo.bricks;
+    source.meshes = demo.meshes;
+    let positions = source.bricks.clone();
+    let (head, imported) = seeded(&service, source).await;
+    let mut ws = service
+        .working(&head.id, "alice", &head.revision)
+        .await
+        .unwrap();
+    let bounds = [
+        positions[1].bounds.expanded(0.1),
+        positions[4].bounds.expanded(0.1),
+    ];
+    let mut individual = ws.neighbors(bounds[0]).await.unwrap();
+    individual.extend(ws.neighbors(bounds[1]).await.unwrap());
+    let wanted: BTreeSet<_> = [1, 2, 3, 5].map(|id| imported.pieces[&id].clone()).into();
+    assert_eq!(individual, wanted);
+
+    let mut old = spatial::DiscoveryPages::new(&ws.tx).unwrap();
+    assert_eq!(ws.spatial_wave(&bounds, &mut old).await.unwrap(), wanted);
+    let page_reads = old.page_reads();
+    let charged = ws.loaded_bytes;
+    assert_eq!(ws.spatial_wave(&bounds, &mut old).await.unwrap(), wanted);
+    assert_eq!(old.page_reads(), page_reads);
+    assert!(old.page_hits() > 0);
+    assert_eq!(ws.loaded_bytes, charged);
+    drop(old);
+
+    let removed = ws.piece(&imported.pieces[&3]).await.unwrap().unwrap();
+    ws.replace(Some(&removed), None).await.unwrap();
+    let mut staged = spatial::DiscoveryPages::new(&ws.tx).unwrap();
+    let updated = ws.spatial_wave(&bounds, &mut staged).await.unwrap();
+    assert_eq!(
+        updated,
+        wanted
+            .into_iter()
+            .filter(|id| id != &removed.id)
+            .collect::<BTreeSet<_>>()
+    );
+}
+
+#[tokio::test]
 async fn dependency_profile_reports_a_read_only_closure_without_publishing() {
     let service = service();
     let (head, imported) = seeded(&service, scene(10.)).await;
     let report = service
-        .profile_dependencies(&head.id, &imported.assembly, 5)
+        .profile_dependencies(&head.id, &imported.assembly, 5, None)
         .await
         .unwrap();
     assert_eq!(report["read_only"], true);
@@ -1078,6 +1139,15 @@ async fn dependency_profile_reports_a_read_only_closure_without_publishing() {
     assert_eq!(report["revision"], imported.accepted.revision.to_string());
     assert_eq!(report["discovery"]["visited"], 2);
     assert_eq!(report["discovery"]["active_phase"], "complete");
+    let sparse = service
+        .profile_dependencies(&head.id, &imported.assembly, 5, Some(1))
+        .await
+        .unwrap();
+    assert_eq!(sparse["seed_local_id"], 1);
+    assert_eq!(sparse["affected_pieces"], 1);
+    assert!(sparse["discovery"]["spatial_pages"].as_u64().unwrap() > 0);
+    assert!(sparse["scratch_bytes"].as_u64().unwrap() > 0);
+    assert_eq!(sparse["revision"], report["revision"]);
     let workspace = service
         .profile_workspace(&head.id, &imported.assembly, "alice", 5)
         .await
@@ -1097,7 +1167,7 @@ async fn dependency_profile_reports_a_read_only_closure_without_publishing() {
     for seconds in [0, 1801] {
         assert!(
             service
-                .profile_dependencies(&head.id, &imported.assembly, seconds)
+                .profile_dependencies(&head.id, &imported.assembly, seconds, None)
                 .await
                 .is_err()
         );

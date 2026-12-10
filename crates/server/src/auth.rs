@@ -18,6 +18,8 @@ use std::{
 };
 use tokio::sync::RwLock;
 
+const SESSION_SECONDS: u64 = 7 * 86400;
+
 fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -178,7 +180,8 @@ impl Auth {
         let value = auth
             .sign(&Session {
                 user_id: user.into(),
-                expires: now() + 60,
+                // Use the real lifetime so slow integration tests can keep one login.
+                expires: now() + SESSION_SECONDS,
             })
             .unwrap();
         let mut headers = HeaderMap::new();
@@ -547,9 +550,9 @@ pub async fn callback(
             "ergo_session",
             &s.auth.sign(&Session {
                 user_id: id,
-                expires: now() + 7 * 86400,
+                expires: now() + SESSION_SECONDS,
             })?,
-            7 * 86400,
+            SESSION_SECONDS,
         ))?,
     );
     response.headers_mut().append(
