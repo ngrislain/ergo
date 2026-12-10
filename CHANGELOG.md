@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Added
+
+- Add a read-only operator command to stream packed cell geometry at a pinned
+  revision for client-side dependency experiments.
+
 ## [v0.8.1] — 2026-12-10
 
 ### Changed

@@ -609,6 +609,37 @@ async fn main() -> Result<()> {
         );
         return Ok(());
     }
+    if command.as_deref() == Some("shared-stream-packed") {
+        let usage = "Usage: ergo-server shared-stream-packed WORLD_ID REVISION X,Y,Z [X,Y,Z ...]";
+        let id = args.next().context(usage)?;
+        if id == "--help" {
+            println!(
+                "{usage}\nStream one accepted revision as newline-delimited JSON (read-only)."
+            );
+            return Ok(());
+        }
+        let revision = args.next().context(usage)?.parse()?;
+        let cells = args
+            .map(|cell| -> Result<[i64; 3]> {
+                cell.split(',')
+                    .map(str::parse)
+                    .collect::<std::result::Result<Vec<_>, _>>()?
+                    .try_into()
+                    .map_err(|_| anyhow::anyhow!("{usage}"))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        // Do not bootstrap the part library: its first-run path can publish.
+        let shared = shared::SharedWorlds::from_env(store)?;
+        shared
+            .stream_packed_cells(
+                &id,
+                &revision,
+                &cells,
+                std::io::BufWriter::new(std::io::stdout()),
+            )
+            .await?;
+        return Ok(());
+    }
     let library = parts::Parts::bootstrap(&store).await?;
     if let Some(command) = command {
         let id = args.next().context("Expected a shared-world UUID")?;

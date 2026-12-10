@@ -119,6 +119,45 @@ size. Use container memory telemetry (including filesystem cache) for peak
 memory: charged CBOR bytes and SQLite file size are diagnostic counters, not
 memory measurements.
 
+### Profile bulk geometry without solving
+
+`shared-stream-packed` is a read-only operator prototype for feeding geometry to
+a native client. Run it with the configured storage namespace and an explicit
+accepted revision. Supply 1–32 distinct public cell coordinates (`X,Y,Z`, in
+128-unit storage cells):
+
+```sh
+target/release/ergo-server shared-stream-packed WORLD_ID REVISION 1,1,0 2,1,0 > cells.ndjson
+```
+
+Stdout contains geometry; keep the file private for private worlds. The first
+record (`kind:"header"`) pins the world, revision, physical-model CID and requested
+cells. Each `page` contains a cell, shard, and posed piece records with stable
+IDs and mesh CIDs, without mesh vertices. A `cell_complete` gives page and
+piece counts; an unallocated cell has zero counts and `allocated:false`. A
+piece may occur in several cells; deduplicate by global ID and check agreement.
+Accept the transfer only if it ends with `kind:"complete"` and every requested
+cell and its counts were accounted for. An allocated unpacked cell fails the
+command rather than returning it as empty. The command does not initialize the
+part library if the store is unconfigured.
+
+This measures data transfer and lets a client test dependency discovery; it
+does not enumerate the affected domain, export explicit joints, or authorize an
+edit. Measure time to first page and time to completion separately. Production
+publication still performs its normal discovery and stability checks.
+
+A December 10, 2026 profile read the castle revision
+`01a0107596d500b6c0d16af87e8e4d9d7f7ed4a2a7a282d2a6945d73f298a3c9` from
+Scaleway S3 with a local debug build. It used cells `X=0..2`, `Y=0..2`,
+`Z=-1..0`, plus `0,-1,0`. The first packed page arrived after 3.65 s; all 4,098
+pages (14.8 MB of newline-delimited JSON) arrived in 146.2 s. The exporter
+peaked at 124 MB RSS on macOS. The client matched all 27,835 castle poses to
+the earlier pinned export and found 27,833 castle members in a 2.37 s nominal
+body-box walk from window `7023`, using mesh bounds from that export. These are
+local transfer and traversal measurements, not server-side admission timings.
+
+### Diagnose a slow or interrupted edit
+
 To reproduce an explicit **full assembly materialization** without returning its scene,
 use `ergo-server shared-profile-workspace WORLD_ID ASSEMBLY_ID ACTOR_ID [SECONDS]`
 with the same private storage configuration. Its default deadline is 600 seconds
