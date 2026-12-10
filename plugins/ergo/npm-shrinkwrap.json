@@ -1,19 +1,19 @@
 {
   "name": "@ngrislain/ergo-plugin",
-  "version": "0.8.1",
+  "version": "0.9.0",
   "lockfileVersion": 3,
   "requires": true,
   "packages": {
     "": {
       "name": "@ngrislain/ergo-plugin",
-      "version": "0.8.1",
+      "version": "0.9.0",
       "dependencies": {
-        "@ngrislain/ergo-mcp": "0.8.1"
+        "@ngrislain/ergo-mcp": "0.9.0"
       }
     },
     "node_modules/@ngrislain/ergo-mcp": {
-      "resolved": "https://registry.npmjs.org/@ngrislain/ergo-mcp/-/ergo-mcp-0.8.1.tgz",
-      "version": "0.8.1"
+      "resolved": "https://registry.npmjs.org/@ngrislain/ergo-mcp/-/ergo-mcp-0.9.0.tgz",
+      "version": "0.9.0"
     }
   }
 }

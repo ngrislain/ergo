@@ -81,6 +81,82 @@ async fn packed_pieces(
 }
 
 #[tokio::test]
+async fn packed_stream_pins_geometry_and_marks_complete_and_missing_cells() {
+    let service = service();
+    let (head, imported) = seeded(&service, scene(127.)).await;
+    let id = &imported.pieces[&1];
+    let original = piece(&service, &head.id, id).await;
+    let mut recolor = edit(&service, &head, id, glam::DVec3::ZERO).await;
+    recolor.pieces[0].geometry.as_mut().unwrap().color = 14;
+    let newer = service
+        .prepare(&head.id, "alice", recolor)
+        .await
+        .unwrap()
+        .publish()
+        .await
+        .unwrap();
+    let mut cells: Vec<[i64; 3]> = original.replicas.iter().copied().map(Into::into).collect();
+    assert!(cells.len() > 1);
+    let empty = [4000, 4000, 0];
+    cells.push(empty);
+    let mut output = Vec::new();
+    service
+        .stream_packed_cells(&head.id, &head.revision, &cells, &mut output)
+        .await
+        .unwrap();
+    let frames: Vec<serde_json::Value> = std::str::from_utf8(&output)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(frames[0]["revision"], serde_json::json!(head.revision));
+    assert_eq!(frames[0]["cells"], serde_json::json!(cells));
+    assert_eq!(frames.last().unwrap()["kind"], "complete");
+    let pages: Vec<_> = frames.iter().filter(|r| r["kind"] == "page").collect();
+    assert_eq!(pages.len(), cells.len() - 1);
+    for page in pages {
+        assert_eq!(page["pieces"], serde_json::json!([&original]));
+    }
+    assert_eq!(
+        frames[frames.len() - 2],
+        serde_json::json!({
+            "kind": "cell_complete", "coord": empty, "allocated": false, "pages": 0, "pieces": 0
+        })
+    );
+    let snapshot = service
+        .repo(&head.id)
+        .unwrap()
+        .checkout("main")
+        .await
+        .unwrap();
+    assert_eq!(snapshot.id(), &newer.revision);
+    snapshot.close().await.unwrap();
+
+    let coord = cells[0].into();
+    let mut tx = service.repo(&head.id).unwrap().begin("main").await.unwrap();
+    let mut header: spatial::BlockHeader =
+        tx.get(&spatial::directory(coord)).await.unwrap().unwrap();
+    header.packed = false;
+    tx.put(&spatial::directory(coord), &header).await.unwrap();
+    let unpacked = tx
+        .commit("test", "Unpacked stream fixture", Default::default())
+        .await
+        .unwrap();
+    output.clear();
+    let error = service
+        .stream_packed_cells(&head.id, unpacked.snapshot.id(), &cells, &mut output)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("has no packed projection"));
+    assert!(
+        !std::str::from_utf8(&output)
+            .unwrap()
+            .contains("\"kind\":\"complete\"")
+    );
+    unpacked.snapshot.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn packed_pages_track_appearance_moves_deletions_and_historical_snapshots() {
     let service = service();
     let (head, imported) = seeded(&service, scene(100.)).await;

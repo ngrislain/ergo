@@ -124,6 +124,12 @@ When only an assembly or piece ID is needed, follow its identity index rather
 than downloading a region. The fine index also remains authoritative for edit
 dependencies, where permissions, staged edits and concurrent changes matter.
 
+The [packed geometry stream](operations.md#profile-bulk-geometry-without-solving)
+lets an operator read bounded pages from explicit cells at one revision without
+materializing a browser packet or reading mesh vertices. It uses the same
+packed read projection and limits concurrent page reads to eight. It is an
+input for client experiments, not proof of a complete mechanical domain.
+
 The browser caches completed region packets locally and builds a resident octree.
 For MCP position lookup, the server builds a per-cell index of physical bounds
 sorted by their lower X edge. Queries skip the tail outside the search extent,

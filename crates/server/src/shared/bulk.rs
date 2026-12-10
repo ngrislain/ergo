@@ -4,6 +4,7 @@ use super::read_cache::ViewKey;
 use super::*;
 use ergo_world::BlockCoord;
 use futures::{StreamExt, TryStreamExt};
+use std::io::Write;
 
 pub(super) const PAGE_BYTES: usize = 1024 * 1024;
 pub(super) const PAGE_PIECES: usize = 1024;
@@ -167,15 +168,38 @@ impl Updates {
 pub(super) async fn read_block(
     snapshot: &Snapshot,
     coord: BlockCoord,
-    mut consume: impl FnMut(Page) -> SharedResult<()>,
+    consume: impl FnMut(Page) -> SharedResult<()>,
 ) -> SharedResult<bool> {
+    if !block_header(snapshot, coord)
+        .await?
+        .is_some_and(|header| header.packed)
+    {
+        return Ok(false);
+    }
+    read_pages(snapshot, coord, READ_CONCURRENCY, consume).await?;
+    Ok(true)
+}
+
+async fn block_header(
+    snapshot: &Snapshot,
+    coord: BlockCoord,
+) -> SharedResult<Option<spatial::BlockHeader>> {
     let header = snapshot
         .get_limited::<spatial::BlockHeader>(&spatial::directory(coord), 4096)
         .await?;
-    let Some(header) = header.filter(|header| header.packed) else {
-        return Ok(false);
-    };
-    ensure!(header.coord == coord, "Block directory mismatch");
+    ensure!(
+        header.as_ref().is_none_or(|header| header.coord == coord),
+        "Block directory mismatch"
+    );
+    Ok(header)
+}
+
+async fn read_pages(
+    snapshot: &Snapshot,
+    coord: BlockCoord,
+    concurrency: usize,
+    mut consume: impl FnMut(Page) -> SharedResult<()>,
+) -> SharedResult<()> {
     let mut after = None;
     loop {
         let page = snapshot
@@ -191,7 +215,7 @@ pub(super) async fn read_block(
                 );
                 Ok::<_, SharedError>(value)
             })
-            .buffered(READ_CONCURRENCY);
+            .buffered(concurrency);
         while let Some(value) = values.try_next().await? {
             consume(value)?;
         }
@@ -200,10 +224,124 @@ pub(super) async fn read_block(
             break;
         }
     }
-    Ok(true)
+    Ok(())
+}
+
+#[derive(Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum StreamRecord<'a> {
+    Header {
+        format: &'static str,
+        world: &'a str,
+        revision: &'a ContentId,
+        physical_model: &'a ContentId,
+        cells: &'a [BlockCoord],
+    },
+    Page {
+        coord: BlockCoord,
+        shard: u8,
+        pieces: Vec<Piece>,
+    },
+    CellComplete {
+        coord: BlockCoord,
+        allocated: bool,
+        pages: usize,
+        pieces: usize,
+    },
+    Complete,
+}
+
+fn write_record(output: &mut impl Write, record: StreamRecord<'_>) -> SharedResult<()> {
+    serde_json::to_writer(&mut *output, &record).context("Encode packed cell stream")?;
+    output
+        .write_all(b"\n")
+        .context("Write packed cell stream")?;
+    output.flush().context("Flush packed cell stream")?;
+    Ok(())
 }
 
 impl SharedWorlds {
+    /// Stream packed piece metadata for explicitly selected cells at an accepted
+    /// revision. This is a read-only operator tool, not a mechanical certificate.
+    pub async fn stream_packed_cells(
+        &self,
+        id: &str,
+        revision: &ContentId,
+        cells: &[[i64; 3]],
+        mut output: impl Write,
+    ) -> SharedResult<()> {
+        ensure!(
+            (1..=32).contains(&cells.len())
+                && cells
+                    .iter()
+                    .flatten()
+                    .all(|n| n.unsigned_abs() < 1_000_000_000)
+                && cells.iter().collect::<BTreeSet<_>>().len() == cells.len(),
+            "Specify 1–32 distinct valid cells"
+        );
+        let cells: Vec<BlockCoord> = cells.iter().copied().map(Into::into).collect();
+        let snapshot = self.repo(id)?.accepted_snapshot("main", revision).await?;
+        let result = async {
+            let meta: Metadata = snapshot
+                .get_limited(&root(2), self.limits.bytes)
+                .await?
+                .context("Missing shared metadata")?;
+            meta.require_current_cells()?;
+            write_record(
+                &mut output,
+                StreamRecord::Header {
+                    format: "ergo-packed-cells-1",
+                    world: id,
+                    revision: snapshot.id(),
+                    physical_model: &meta.model,
+                    cells: &cells,
+                },
+            )?;
+            for &coord in &cells {
+                let header = block_header(&snapshot, coord).await?;
+                ensure!(
+                    header.as_ref().is_none_or(|header| header.packed),
+                    "Cell {:?} has no packed projection at this revision",
+                    <[i64; 3]>::from(coord)
+                );
+                let mut pages = 0;
+                let mut pieces = 0;
+                if header.is_some() {
+                    // Limit decoded pages waiting for a slow consumer. This
+                    // small window still overlaps independent store requests.
+                    read_pages(&snapshot, coord, 8, |page| {
+                        pages += 1;
+                        pieces += page.pieces.len();
+                        write_record(
+                            &mut output,
+                            StreamRecord::Page {
+                                coord,
+                                shard: page.shard,
+                                pieces: page.pieces.into_values().collect(),
+                            },
+                        )
+                    })
+                    .await?;
+                }
+                write_record(
+                    &mut output,
+                    StreamRecord::CellComplete {
+                        coord,
+                        allocated: header.is_some(),
+                        pages,
+                        pieces,
+                    },
+                )?;
+            }
+            Ok::<_, SharedError>(())
+        }
+        .await;
+        let closed = snapshot.close().await;
+        result?;
+        closed?;
+        write_record(&mut output, StreamRecord::Complete)
+    }
+
     /// One-block storage projection backfill. Geometry, births and physics are
     /// untouched; an optimistic whole-root watch rejects concurrent changes.
     pub async fn pack_block(&self, id: &str, coord: [i64; 3]) -> anyhow::Result<serde_json::Value> {
