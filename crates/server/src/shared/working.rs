@@ -9,6 +9,7 @@ mod graph;
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
+    time::{Duration, Instant},
 };
 
 pub struct Working {
@@ -27,7 +28,8 @@ pub struct Working {
     joints: SpillMap<ContentId, super::paged::BoundJoint>,
     fixed: SpillMap<ContentId, ()>,
     meshes: BTreeMap<ContentId, Arc<Mesh>>,
-    spatial_refs: BTreeMap<ContentId, Arc<super::spatial::SpatialRef>>,
+    mesh_bounds: BTreeMap<ContentId, MeshBounds>,
+    spatial_refs: SpillMap<ContentId, super::spatial::SpatialRef>,
     bulk: super::bulk::Updates,
     pub regions: BTreeSet<OctreePath>,
     pub new_blocks: BTreeSet<BlockCoord>,
@@ -36,24 +38,40 @@ pub struct Working {
     discovery: Option<DiscoveryProgress>,
 }
 
+struct MeshBounds {
+    schema: u32,
+    part: String,
+    body: Aabb,
+    render: Aabb,
+}
+
 struct DiscoveryProgress {
     visited: usize,
     pending: usize,
+    spatial_pages: usize,
+    spatial_page_hits: usize,
     phase: &'static str,
-    since: std::time::Instant,
-    milliseconds: BTreeMap<&'static str, u64>,
+    since: Instant,
+    timings: BTreeMap<&'static str, Duration>,
 }
 impl DiscoveryProgress {
     fn phase(&mut self, next: &'static str) {
-        *self.milliseconds.entry(self.phase).or_default() +=
-            self.since.elapsed().as_millis() as u64;
+        *self.timings.entry(self.phase).or_default() += self.since.elapsed();
         self.phase = next;
-        self.since = std::time::Instant::now();
+        self.since = Instant::now();
     }
     fn report(&self) -> serde_json::Value {
-        let mut milliseconds = self.milliseconds.clone();
-        *milliseconds.entry(self.phase).or_default() += self.since.elapsed().as_millis() as u64;
-        serde_json::json!({"visited":self.visited,"pending":self.pending,"active_phase":self.phase,"phase_milliseconds":milliseconds})
+        let mut timings = self.timings.clone();
+        *timings.entry(self.phase).or_default() += self.since.elapsed();
+        let milliseconds: BTreeMap<_, _> = timings
+            .into_iter()
+            .map(|(phase, elapsed)| (phase, elapsed.as_millis()))
+            .collect();
+        serde_json::json!({
+            "visited": self.visited, "pending": self.pending, "active_phase": self.phase,
+            "spatial_pages": self.spatial_pages, "spatial_page_hits": self.spatial_page_hits,
+            "phase_milliseconds": milliseconds,
+        })
     }
 }
 impl Working {
@@ -105,6 +123,7 @@ impl Working {
         let joints = tx.local_map()?;
         let fixed = tx.local_map()?;
         let pieces = tx.local_map()?;
+        let spatial_refs = tx.local_map()?;
         let mut result = Self {
             tx,
             metadata,
@@ -119,7 +138,8 @@ impl Working {
             joints,
             fixed,
             meshes: BTreeMap::new(),
-            spatial_refs: BTreeMap::new(),
+            mesh_bounds: BTreeMap::new(),
+            spatial_refs,
             bulk: Default::default(),
             regions: BTreeSet::new(),
             new_blocks: BTreeSet::new(),
@@ -138,39 +158,37 @@ impl Working {
     pub(super) fn piece_limit(&self) -> usize {
         self.limits.pieces
     }
-    pub(super) async fn spatial_ref(
+    /// Load one spatial page's immutable references, charging each CID only once.
+    pub(super) async fn load_spatial_refs(
         &mut self,
-        id: &ContentId,
-    ) -> SharedResult<Arc<super::spatial::SpatialRef>> {
-        if let Some(value) = self.spatial_refs.get(id) {
-            return Ok(value.clone());
-        }
-        let value: super::spatial::SpatialRef = self.tx.blob_limited(id, self.remaining()).await?;
-        self.charge(&value)?;
-        let value = Arc::new(value);
-        self.spatial_refs.insert(id.clone(), value.clone());
-        Ok(value)
-    }
-    pub(super) async fn load_spatial_refs(&mut self, ids: BTreeSet<ContentId>) -> SharedResult<()> {
+        ids: BTreeSet<ContentId>,
+    ) -> SharedResult<Vec<super::spatial::SpatialRef>> {
         use futures::{StreamExt, TryStreamExt};
-        let tx = &self.tx;
-        let limit = self.remaining();
-        let records: Vec<_> = futures::stream::iter(
-            ids.into_iter()
-                .filter(|id| !self.spatial_refs.contains_key(id)),
-        )
-        .map(|id| async move {
-            let value: super::spatial::SpatialRef = tx.blob_limited(&id, limit).await?;
-            Ok::<_, SharedError>((id, value))
-        })
-        .buffered(READ_CONCURRENCY)
-        .try_collect()
-        .await?;
-        for (id, value) in records {
-            self.charge(&value)?;
-            self.spatial_refs.insert(id, Arc::new(value));
+        let mut records = Vec::with_capacity(ids.len());
+        let mut missing = Vec::new();
+        for id in ids {
+            if let Some(record) = self.spatial_refs.get(&id)? {
+                records.push(record);
+            } else {
+                missing.push(id);
+            }
         }
-        Ok(())
+        let tx = &self.tx;
+        let limit = self.remaining().min(super::spatial::MAX_INDEX_RECORD_BYTES);
+        let fetched: Vec<_> = futures::stream::iter(missing)
+            .map(|id| async move {
+                let value: super::spatial::SpatialRef = tx.blob_limited(&id, limit).await?;
+                Ok::<_, SharedError>((id, value))
+            })
+            .buffered(READ_CONCURRENCY)
+            .try_collect()
+            .await?;
+        for (id, value) in fetched {
+            self.charge(&value)?;
+            self.spatial_refs.insert(id, value.clone())?;
+            records.push(value);
+        }
+        Ok(records)
     }
     pub fn charge<T: Serialize>(&mut self, value: &T) -> SharedResult<()> {
         let bytes = canonical_cbor(value)?.len();
@@ -358,16 +376,45 @@ impl Working {
         if let Some(mesh) = self.meshes.get(id) {
             return Ok(mesh.clone());
         }
-        let mesh: Mesh = self.tx.blob_limited(id, self.remaining()).await?;
-        self.charge(&mesh)?;
-        crate::import::validate_catalogue_mesh(&mesh)?;
-        let mesh = Arc::new(mesh);
+        let mesh = Arc::new(self.read_mesh(id).await?);
         self.meshes.insert(id.clone(), mesh.clone());
         Ok(mesh)
     }
+
+    async fn read_mesh(&mut self, id: &ContentId) -> SharedResult<Mesh> {
+        if self.mesh_bounds.contains_key(id) {
+            // The same immutable mesh has already been verified and charged.
+            return Ok(self.tx.blob_limited(id, self.limits.bytes).await?);
+        }
+        let mesh: Mesh = self.tx.blob_limited(id, self.remaining()).await?;
+        self.charge(&mesh)?;
+        crate::import::validate_catalogue_mesh(&mesh)?;
+        self.mesh_bounds.insert(
+            id.clone(),
+            MeshBounds {
+                schema: mesh.schema,
+                part: mesh.part.clone(),
+                body: mesh.body_bounds,
+                render: mesh.bounds,
+            },
+        );
+        Ok(mesh)
+    }
+
     pub async fn brick(&mut self, piece: &Piece, local_id: u32) -> SharedResult<ergo_world::Brick> {
-        let mesh = self.mesh(&piece.mesh).await?;
-        Ok(piece.geometry.brick(local_id, mesh.as_ref())?)
+        if !self.mesh_bounds.contains_key(&piece.mesh) {
+            // Spatial/physical checks only need bounds; release the vertices
+            // immediately after verifying the mesh from the catalogue.
+            self.read_mesh(&piece.mesh).await?;
+        }
+        let bounds = &self.mesh_bounds[&piece.mesh];
+        Ok(piece.geometry.brick_from_bounds(
+            local_id,
+            bounds.schema,
+            &bounds.part,
+            bounds.body,
+            bounds.render,
+        )?)
     }
     pub async fn cells(&mut self, piece: &Piece) -> SharedResult<BTreeSet<BlockCoord>> {
         let brick = self.brick(piece, 1).await?;
@@ -425,9 +472,9 @@ impl Working {
     /// pieces already in the closure (whose own neighbours are already in it).
     /// Equivalent to `discover(members ∪ known)` when only the members may have
     /// changed, but the members' outside neighbours come from one spatial query
-    /// over their combined bounds instead of one store round trip per member,
-    /// so a one-brick edit of a large assembly does not walk the store piece by
-    /// piece. Pieces found outside the members continue the ordinary discovery.
+    /// over their combined bounds instead of one spatial query per member.
+    /// The whole-member operator profile uses this path. Pieces found outside
+    /// the members continue the ordinary discovery.
     pub async fn discover_members(
         &mut self,
         members: &BTreeSet<ContentId>,
@@ -479,19 +526,22 @@ impl Working {
     ) -> SharedResult<BTreeSet<ContentId>> {
         let mut visited = self.tx.local_map::<ContentId, ()>()?;
         let mut stack = self.tx.local_map::<ContentId, ()>()?;
+        let mut spatial = super::spatial::DiscoveryPages::new(&self.tx)?;
         for id in known {
             visited.insert(id, ())?;
         }
         for id in seeds {
             stack.insert(id.clone(), ())?;
         }
-        let started = std::time::Instant::now();
+        let started = Instant::now();
         self.discovery = Some(DiscoveryProgress {
             visited: visited.len(),
             pending: stack.len(),
+            spatial_pages: 0,
+            spatial_page_hits: 0,
             phase: "warming",
             since: started,
-            milliseconds: BTreeMap::new(),
+            timings: BTreeMap::new(),
         });
         let mut next_progress = 1024;
         let halo = self
@@ -515,47 +565,7 @@ impl Working {
             }
             self.discovery_phase("warming");
             self.tx.prefetch_read_records(warm, self.remaining()).await;
-            // Broad optional lookahead pays off on large closures; small edits
-            // keep their narrow required reads without an extra page warm-up.
-            if wave.len() >= 16 {
-                self.discovery_phase("spatial_warming");
-                let mut neighbor_bounds = Vec::new();
-                for id in &wave {
-                    if !visited.contains_key(id)?
-                        && let Some(piece) = self.piece(id).await?
-                    {
-                        neighbor_bounds.push(
-                            ergo_world::attachments::bounds(&self.brick(&piece, 1).await?)
-                                .expanded(halo + ergo_world::attachments::PORT_OVERHANG),
-                        );
-                    }
-                }
-                let paths = super::spatial::neighbor_read_paths(&neighbor_bounds)?;
-                self.tx.prefetch_read_paths(paths.clone()).await;
-                self.discovery_phase("spatial_pages_warming");
-                let hints = self
-                    .tx
-                    .prefetch_read_pages(
-                        paths
-                            .into_iter()
-                            .filter(|p| p.octants().first() == Some(&1))
-                            .collect(),
-                        self.remaining(),
-                    )
-                    .await;
-                self.discovery_phase("spatial_hint_pieces");
-                let pieces = hints
-                    .into_iter()
-                    .filter_map(|(path, _)| {
-                        let coord = super::spatial::coordinate(
-                            &OctreePath::new(path.octants().get(..65)?.to_vec()).ok()?,
-                        )
-                        .ok()?;
-                        super::spatial::reference_piece(&path, coord).ok()
-                    })
-                    .collect::<BTreeSet<_>>();
-                self.prefetch_pieces(pieces.into_iter().collect()).await;
-            }
+            let mut bounds = Vec::with_capacity(wave.len());
             for id in wave {
                 if visited.contains_key(&id)? {
                     continue;
@@ -579,27 +589,46 @@ impl Working {
                     }
                 }
                 self.discovery_phase("meshes");
-                let bounds = ergo_world::attachments::bounds(&self.brick(&piece, 1).await?)
-                    .expanded(halo + ergo_world::attachments::PORT_OVERHANG);
-                self.discovery_phase("spatial_neighbors");
-                for peer in self.neighbors(bounds).await? {
-                    if !visited.contains_key(&peer)? {
-                        stack.insert(peer, ())?;
-                    }
-                }
-                self.discovery.as_mut().unwrap().pending = stack.len();
+                bounds.push(
+                    ergo_world::attachments::bounds(&self.brick(&piece, 1).await?)
+                        .expanded(halo + ergo_world::attachments::PORT_OVERHANG),
+                );
             }
+            self.discovery_phase("spatial_neighbors");
+            for peer in self.spatial_wave(&bounds, &mut spatial).await? {
+                if !visited.contains_key(&peer)? {
+                    stack.insert(peer, ())?;
+                }
+            }
+            let progress = self.discovery.as_mut().unwrap();
+            progress.pending = stack.len();
+            progress.spatial_pages = spatial.page_reads();
+            progress.spatial_page_hits = spatial.page_hits();
             if visited.len() >= next_progress {
                 tracing::info!(
                     visited = visited.len(),
                     pending = stack.len(),
                     elapsed_s = started.elapsed().as_secs(),
+                    spatial_pages = spatial.page_reads(),
+                    spatial_page_hits = spatial.page_hits(),
+                    loaded_cbor_bytes = self.loaded_bytes,
+                    scratch_bytes = self.tx.spill_database_bytes()?,
                     "Discovering bounded dependency closure"
                 );
                 next_progress = visited.len() + 1024;
             }
         }
         self.discovery_phase("complete");
+        tracing::info!(
+            visited = visited.len(),
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            spatial_pages = spatial.page_reads(),
+            spatial_page_hits = spatial.page_hits(),
+            loaded_cbor_bytes = self.loaded_bytes,
+            scratch_bytes = self.tx.spill_database_bytes()?,
+            phases = %self.discovery_report(),
+            "Dependency closure completed"
+        );
         // The public validation/audit boundary still consumes the full ID set;
         // only active traversal state is externalized in this phase.
         Ok(visited
@@ -683,6 +712,9 @@ impl Working {
         &mut self,
         affected: &BTreeSet<ContentId>,
     ) -> SharedResult<Option<ergo_world::validation::ValidationReport>> {
+        // Validation builds its own bounds index. Make the discovery reference
+        // rows available for reuse by that index under the same scratch quota.
+        self.spatial_refs.clear()?;
         let sources = self
             .rules
             .values()

@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+## [v0.8.1] — 2026-12-10
+
+### Changed
+
+- Batch shared-edit dependency scans by spatial prefix, spill reusable pages and
+  references to local scratch, and retain only verified mesh bounds during
+  geometry checks. Dependency logs and the single-seed operator profile report
+  spatial page reuse and scratch usage.
+
 ## [v0.8.0] — 2026-12-09
 
 ### Added
@@ -662,7 +671,8 @@ Billing-provider automation, exact global nearest-neighbor search, and optical
 material simulation remain future work. Live cloud deployment is separate from
 the repository's mocked infrastructure and isolated application checks.
 
-[Unreleased]: https://github.com/ngrislain/ergo/compare/v0.8.0...HEAD
+[Unreleased]: https://github.com/ngrislain/ergo/compare/v0.8.1...HEAD
+[v0.8.1]: https://github.com/ngrislain/ergo/compare/v0.8.0...v0.8.1
 [v0.8.0]: https://github.com/ngrislain/ergo/compare/9db1c8927de1cba128f531de1c9bf82950b4bf42...v0.8.0
 [v0.7.0]: https://github.com/ngrislain/ergo/compare/v0.6.0...9db1c8927de1cba128f531de1c9bf82950b4bf42
 [v0.6.0]: https://github.com/ngrislain/ergo/compare/v0.5.42...v0.6.0

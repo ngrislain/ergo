@@ -28,6 +28,8 @@ The native transaction uses this **single** working-state implementation for:
 - application-local maps sharing the same transaction cache and disk budget.
 - native piece-cache records, including cached absence/deletion, preserving
   distinct-identity accounting and read-your-writes without retaining every pose;
+- decoded spatial-reference records, and discovery-pass pages, block headers
+  and directory-presence lookup results;
 - coupled-solver partition/interface records and bounded-cache scalar pages.
 - normalized physical-body records, global-to-local IDs and conservative spatial
   candidates, without retaining a complete affected pose dictionary.
@@ -69,11 +71,19 @@ graph prefix, so removed group/constraint edges cannot survive in the cache.
 Groups remain authoring structure, not physical welds.
 
 Generic dependency traversal keeps its pending and visited sets on disk, retaining
-the previous deterministic largest-ID-first order. It still follows every explicit
-peer, external joint and admissible spatial neighbor. Failure aborts rather than
-pretending an unseen boundary is empty. The returned affected-ID/audit set still
-materializes at the validation boundary; the compact whole-member fast path also
-retains its input sets and spatial index.
+deterministic waves drawn from the largest pending IDs. Each wave shares spatial
+scans of intersecting octree prefixes. The first page or directory-presence read
+registers its normal transaction predicate; subsequent reads reuse the scratch
+result during the same discovery pass. Dropping the pass deletes its scratch
+rows so later phases can reuse that disk space. The transaction observations
+survive, and post-edit discovery gets fresh pages from the staged root.
+Immutable reference records can be reused across passes and are discarded
+before validation builds its own index. Each fetched spatial reference or
+block header is limited to 4 KiB.
+Traversal follows every explicit peer, external joint and admissible spatial
+neighbor. Failure aborts rather than pretending an unseen boundary is empty.
+The returned affected-ID/audit set still materializes at the validation boundary;
+the compact whole-member fast path also retains its input sets and spatial index.
 
 `Rules::dependency_edges` streams directed edges one group's descendants at a
 time. Paged-rule creation and comparison deduplicate them in local disk maps and
@@ -229,9 +239,11 @@ entry is kept merely to cache a commit. These caches do not pin remote history.
 
 ## Remaining resident state
 
-Assembly rules and membership maps, cached meshes/spatial references, the affected
-ID/audit set, HTTP request/response buffers and explicitly requested local/full
-exports still materialize under their existing budgets. Shared-native physical
+Assembly rules and membership maps, compact verified mesh bounds, the affected
+ID/audit set, HTTP request/response buffers and explicitly requested full geometry
+still materialize under their existing budgets. Spatial checks discard mesh
+vertices after verifying the complete mesh and recording its bounds; a later
+request for full geometry can read the same immutable mesh again. Shared-native physical
 poses, constraints, component records, canonical equilibrium inputs, planner and
 independent verifier indexes no longer require full resident copies. The piece
 cache, partition/interface records and global reaction state spill too.

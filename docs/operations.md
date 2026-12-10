@@ -87,12 +87,13 @@ operator CLI with the configured storage namespace:
 ```sh
 cargo build --release --locked -p ergo-server
 target/release/ergo-server shared-profile-dependencies WORLD_ID ASSEMBLY_ID 120
+target/release/ergo-server shared-profile-dependencies WORLD_ID ASSEMBLY_ID 120 --seed-local-id=7023
 ```
 
 The optional deadline defaults to 120 seconds and accepts 1–1,800. The command pins
 the accepted starting revision, loads the selected assembly's rule records and
-warms its piece records, then runs the same combined-member-bounds dependency
-discovery as whole-assembly replacement, with an independent 100,000-piece diagnostic cap and the configured
+warms its piece records, then discovers its outside neighbors using the members'
+combined bounds, with an independent 100,000-piece diagnostic cap and the configured
 working-byte budget. It reports completion/timeout/errors, loaded
 counts, cache statistics and phase times for piece/rule/mesh reads, external joints
 and spatial neighbours. Timeout output contains partial **diagnostic counts**,
@@ -108,6 +109,15 @@ does not publish a candidate/head and explicitly closes its snapshot/transaction
 handles. It may create and release normal GC activity pins; it never clears other
 requests' pins. Run a fresh process for a cold process-cache comparison. Concurrent
 accepted edits do not change the pinned diagnostic revision.
+
+With `--seed-local-id=ID`, the command loads the chosen member and exercises the
+ordinary pre-edit closure, without warming all members or simulating the edit.
+Use it to isolate discovery before an end-to-end staging replay with the same
+CPU and memory limits as production. Compare the old and new closure counts,
+phase times, spatial pages read and reused, store-cache counters, and scratch
+size. Use container memory telemetry (including filesystem cache) for peak
+memory: charged CBOR bytes and SQLite file size are diagnostic counters, not
+memory measurements.
 
 To reproduce an explicit **full assembly materialization** without returning its scene,
 use `ergo-server shared-profile-workspace WORLD_ID ASSEMBLY_ID ACTOR_ID [SECONDS]`
@@ -126,7 +136,8 @@ container stderr (the default `ergo_server=info` filter includes it). Group
 events by `request_id`, using the world, base revision and incident time to
 find the request. Stage start and elapsed-time events distinguish precondition
 reads, old dependency discovery, delta staging, new dependency discovery,
-validation, commit preparation and publication. An accepted revision event
+validation, commit preparation and publication. Closure progress includes
+spatial page reads, cache hits, charged bytes and scratch bytes. An accepted revision event
 means the server published, even if the MCP client later timed out reading it
 back. An `interrupted` outcome means the server future was dropped; it does not
 prove a publish already in progress failed. A missing finish event can also

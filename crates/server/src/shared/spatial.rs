@@ -2,7 +2,11 @@
 //! 1/q. One reference per piece/block avoids replicating a large mesh into every
 //! fine cell. A separate allocated-block directory changes only on first use.
 use super::*;
+use ergo_transactions::{ScanPage, Transaction, spill::SpillMap};
 use ergo_world::{Aabb, BLOCK_SIZE, BlockCoord};
+
+// Spatial index records contain only fixed-size identities, coordinates and bounds.
+pub(super) const MAX_INDEX_RECORD_BYTES: usize = 4096;
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct SpatialRef {
@@ -39,82 +43,6 @@ fn public(bounds: Aabb) -> ([f64; 3], [f64; 3]) {
     (a.min(b).to_array(), a.max(b).to_array())
 }
 
-/// Optional immutable lookahead for a wave of required neighbour queries. This
-/// computes spatial paths only; the ordinary query still observes its precise
-/// directories/prefixes and reads pending values through the transaction.
-pub(super) fn neighbor_read_paths(bounds: &[Aabb]) -> SharedResult<Vec<OctreePath>> {
-    const MAX_PATHS: usize = 2048;
-    const DEPTH: usize = 6;
-    let mut cells = BTreeMap::<BlockCoord, Vec<([f64; 3], [f64; 3])>>::new();
-    for &bounds in bounds {
-        let (lo, hi) = public(bounds);
-        let low = lo.map(|v| (v / BLOCK_SIZE).floor() as i64);
-        let high = hi.map(|v| (v / BLOCK_SIZE).floor() as i64);
-        let lengths =
-            std::array::from_fn::<_, 3, _>(|a| i128::from(high[a]) - i128::from(low[a]) + 1);
-        // Large/custom parts retain the normal bounded query; speculative
-        // lookahead must not enumerate an enormous geographic volume.
-        if lengths.iter().any(|n| !(1..=8).contains(n)) || lengths.iter().product::<i128>() > 8 {
-            continue;
-        }
-        for x in low[0]..=high[0] {
-            for y in low[1]..=high[1] {
-                for z in low[2]..=high[2] {
-                    let coord = [x, y, z].into();
-                    if cells.len() < 512 || cells.contains_key(&coord) {
-                        cells.entry(coord).or_default().push((lo, hi));
-                    }
-                }
-            }
-        }
-    }
-    let mut paths = BTreeSet::new();
-    let mut ordered = Vec::new();
-    let mut queue = std::collections::VecDeque::new();
-    for (&coord, queries) in &cells {
-        let path = directory(coord);
-        if paths.insert(path.clone()) {
-            ordered.push(path);
-        }
-        let c: [i64; 3] = coord.into();
-        queue.push_back((
-            block_path(coord),
-            c.map(|v| v as f64 * BLOCK_SIZE),
-            BLOCK_SIZE,
-            0,
-            queries,
-        ));
-    }
-    while let Some((prefix, origin, size, depth, queries)) = queue.pop_front() {
-        let path = prefix.child(0)?;
-        if paths.insert(path.clone()) {
-            ordered.push(path);
-        }
-        if paths.len() >= MAX_PATHS {
-            break;
-        }
-        if depth == DEPTH {
-            continue;
-        }
-        let half = size / 2.;
-        for q in 0..8u8 {
-            let child_origin =
-                std::array::from_fn(|a| origin[a] + if q & (1 << a) != 0 { half } else { 0. });
-            if queries.iter().any(|(lo, hi)| {
-                (0..3).all(|a| child_origin[a] <= hi[a] && child_origin[a] + half >= lo[a])
-            }) {
-                queue.push_back((
-                    prefix.child(1)?.child(q)?,
-                    child_origin,
-                    half,
-                    depth + 1,
-                    queries,
-                ));
-            }
-        }
-    }
-    Ok(ordered)
-}
 fn reference(piece: &ContentId, coord: BlockCoord, bounds: Aabb) -> OctreePath {
     let (lo, hi) = public(bounds);
     let c: [i64; 3] = coord.into();
@@ -223,26 +151,6 @@ mod tests {
             }
         }
     }
-
-    #[test]
-    fn neighbour_lookahead_is_bounded_and_only_targets_requested_blocks() {
-        let bounds = Aabb::new(
-            glam::DVec3::new(8., 2., -20.),
-            glam::DVec3::new(16., 3., -12.),
-        );
-        let paths = neighbor_read_paths(&[bounds]).unwrap();
-        assert!(!paths.is_empty() && paths.len() <= 2048);
-        let block = block_path([0, 0, 0].into());
-        let dir = directory([0, 0, 0].into());
-        assert!(
-            paths
-                .iter()
-                .all(|p| *p == dir || p.octants().starts_with(block.octants()))
-        );
-        let huge = Aabb::new(glam::DVec3::splat(-1e10), glam::DVec3::splat(1e10));
-        assert!(neighbor_read_paths(&[huge]).unwrap().is_empty());
-        assert_eq!(neighbor_read_paths(&[bounds, bounds]).unwrap(), paths);
-    }
 }
 
 impl Working {
@@ -315,7 +223,8 @@ impl Working {
         bounds: Aabb,
         excluded: &BTreeSet<ContentId>,
     ) -> SharedResult<BTreeSet<ContentId>> {
-        self.query_spatial_neighbors(bounds, excluded, false).await
+        self.query_spatial_neighbors(&[bounds], excluded, false, None)
+            .await
     }
     pub(super) async fn has_spatial_neighbor_excluding(
         &mut self,
@@ -323,32 +232,61 @@ impl Working {
         excluded: &BTreeSet<ContentId>,
     ) -> SharedResult<bool> {
         Ok(!self
-            .query_spatial_neighbors(bounds, excluded, true)
+            .query_spatial_neighbors(&[bounds], excluded, true, None)
             .await?
             .is_empty())
     }
+    /// Find the union of a discovery wave's neighbours without scanning the
+    /// gaps between its boxes. Every required scan still uses the transaction.
+    pub(super) async fn spatial_wave(
+        &mut self,
+        bounds: &[Aabb],
+        pages: &mut DiscoveryPages,
+    ) -> SharedResult<BTreeSet<ContentId>> {
+        self.query_spatial_neighbors(bounds, &BTreeSet::new(), false, Some(pages))
+            .await
+    }
+
     async fn query_spatial_neighbors(
         &mut self,
-        bounds: Aabb,
+        bounds: &[Aabb],
         excluded: &BTreeSet<ContentId>,
         first_only: bool,
+        mut pages: Option<&mut DiscoveryPages>,
     ) -> SharedResult<BTreeSet<ContentId>> {
         let mut result = BTreeSet::new();
-        let (query_lo, query_hi) = public(bounds);
         self.discovery_phase("spatial_cover");
-        for region in address::cover(bounds)? {
+        let mut regions = BTreeMap::<OctreePath, Vec<Aabb>>::new();
+        for &bounds in bounds {
+            for region in address::cover(bounds)? {
+                regions.entry(region).or_default().push(bounds);
+            }
+        }
+        for (region, queries) in regions {
             let mut p = region.octants().to_vec();
             p[0] = 5;
             let directory = OctreePath::new(p)?;
-            self.regions.insert(region.clone());
+            self.regions.insert(region);
             let mut after = None;
             loop {
                 self.discovery_phase("spatial_directory");
-                let page = self.tx.scan_page(&directory, after.as_ref(), 128).await?;
+                let page = match pages.as_deref_mut() {
+                    Some(pages) => pages.scan(&mut self.tx, &directory, after.as_ref()).await?,
+                    None => self.tx.scan_page(&directory, after.as_ref(), 128).await?,
+                };
                 for (path, cid) in page.leaves {
                     self.discovery_phase("spatial_headers");
-                    let h: BlockHeader = self.tx.blob_limited(&cid, self.remaining()).await?;
-                    self.charge(&h)?;
+                    let h: BlockHeader = match pages.as_deref_mut() {
+                        Some(pages) => pages.header(self, &cid).await?,
+                        None => {
+                            let h = self
+                                .tx
+                                .blob_limited(&cid, self.remaining().min(MAX_INDEX_RECORD_BYTES))
+                                .await?;
+                            self.charge(&h)?;
+                            h
+                        }
+                    };
                     ensure!(coordinate(&path)? == h.coord, "Block directory mismatch");
                     let c: [i64; 3] = h.coord.into();
                     let mut stack = vec![(
@@ -358,12 +296,13 @@ impl Working {
                         0,
                     )];
                     while let Some((prefix, origin, size, depth)) = stack.pop() {
-                        if (0..3).any(|a| origin[a] > query_hi[a] || origin[a] + size < query_lo[a])
-                        {
+                        let node = node_bounds(origin, size);
+                        if !queries.iter().any(|query| query.intersects(node)) {
                             continue;
                         }
-                        let full = (0..3)
-                            .all(|a| origin[a] >= query_lo[a] && origin[a] + size <= query_hi[a]);
+                        // A subtree scan is only allowed if an individual box
+                        // would have scanned that subtree on its own.
+                        let full = queries.iter().any(|query| query.contains(node));
                         let own = if full {
                             prefix.clone()
                         } else {
@@ -372,42 +311,50 @@ impl Working {
                         let mut cursor = None;
                         loop {
                             self.discovery_phase("spatial_index");
-                            let refs = self
-                                .tx
-                                .scan_page_prefetched(&own, cursor.as_ref(), 128)
-                                .await?;
-                            let mut ids = Vec::new();
+                            let refs = match pages.as_deref_mut() {
+                                Some(pages) => {
+                                    pages.scan(&mut self.tx, &own, cursor.as_ref()).await?
+                                }
+                                None => {
+                                    self.tx
+                                        .scan_page_prefetched(&own, cursor.as_ref(), 128)
+                                        .await?
+                                }
+                            };
+                            let mut ids = BTreeSet::new();
                             for (path, cid) in refs.leaves {
                                 if !excluded.is_empty()
                                     && excluded.contains(&reference_piece(&path, h.coord)?)
                                 {
                                     continue;
                                 }
-                                ids.push(cid);
+                                ids.insert(cid);
                             }
                             self.discovery_phase("spatial_references");
-                            self.load_spatial_refs(ids.iter().cloned().collect())
-                                .await?;
+                            let records: Vec<_> = self
+                                .load_spatial_refs(ids)
+                                .await?
+                                .into_iter()
+                                .filter(|r| {
+                                    !result.contains(&r.piece)
+                                        && queries.iter().any(|query| query.intersects(r.bounds))
+                                })
+                                .collect();
                             if !first_only {
-                                let mut candidates = Vec::new();
-                                for cid in &ids {
-                                    let r = self.spatial_ref(cid).await?;
-                                    if r.bounds.intersects(bounds) {
-                                        candidates.push(r.piece.clone());
-                                    }
-                                }
                                 self.discovery_phase("spatial_pieces_warming");
-                                self.prefetch_pieces(candidates).await;
+                                self.prefetch_pieces(
+                                    records.iter().map(|r| r.piece.clone()).collect(),
+                                )
+                                .await;
                             }
-                            for cid in ids {
-                                let r = self.spatial_ref(&cid).await?;
-                                if !r.bounds.intersects(bounds) {
-                                    continue;
-                                }
+                            for r in records {
                                 self.discovery_phase("spatial_pieces");
                                 if let Some(piece) = self.piece(&r.piece).await? {
                                     self.discovery_phase("spatial_meshes");
-                                    if !self.brick(&piece, 1).await?.bounds.intersects(bounds) {
+                                    let body = self.brick(&piece, 1).await?.bounds;
+                                    if !queries.iter().any(|query| {
+                                        query.intersects(r.bounds) && query.intersects(body)
+                                    }) {
                                         continue;
                                     }
                                     result.insert(r.piece.clone());
@@ -429,14 +376,17 @@ impl Working {
                                 let origin = std::array::from_fn(|a| {
                                     origin[a] + if q & (1 << a) != 0 { half } else { 0. }
                                 });
-                                if (0..3).any(|a| {
-                                    origin[a] > query_hi[a] || origin[a] + half < query_lo[a]
-                                }) {
+                                let box_at_child = node_bounds(origin, half);
+                                if !queries.iter().any(|query| query.intersects(box_at_child)) {
                                     continue;
                                 }
                                 let child = prefix.child(1)?.child(q)?;
                                 self.discovery_phase("spatial_presence");
-                                if self.tx.directory_exists(&child).await? {
+                                let present = match pages.as_deref_mut() {
+                                    Some(pages) => pages.exists(&mut self.tx, &child).await?,
+                                    None => self.tx.directory_exists(&child).await?,
+                                };
+                                if present {
                                     stack.push((child, origin, half, depth + 1));
                                 }
                             }
@@ -450,5 +400,91 @@ impl Working {
             }
         }
         Ok(result)
+    }
+}
+
+fn node_bounds(origin: [f64; 3], size: f64) -> Aabb {
+    use ergo_world::coordinates::internal;
+    let origin = glam::DVec3::from_array(origin);
+    let a = internal(origin);
+    let b = internal(origin + glam::DVec3::splat(size));
+    Aabb::new(a.min(b), a.max(b))
+}
+
+/// Disposable pages for one closure pass over a fixed transaction working root.
+/// The first read registers the normal conflict predicate. Dropping this cache
+/// frees its scratch rows and leaves those predicates with the transaction.
+pub(super) struct DiscoveryPages {
+    pages: SpillMap<Vec<u8>, ScanPage>,
+    presence: SpillMap<OctreePath, bool>,
+    headers: SpillMap<ContentId, BlockHeader>,
+    reads: usize,
+    hits: usize,
+}
+
+impl DiscoveryPages {
+    pub(super) fn new(tx: &Transaction) -> SharedResult<Self> {
+        Ok(Self {
+            pages: tx.local_map()?,
+            presence: tx.local_map()?,
+            headers: tx.local_map()?,
+            reads: 0,
+            hits: 0,
+        })
+    }
+
+    async fn scan(
+        &mut self,
+        tx: &mut Transaction,
+        prefix: &OctreePath,
+        after: Option<&OctreePath>,
+    ) -> SharedResult<ScanPage> {
+        let mut key = prefix.octants().to_vec();
+        if let Some(after) = after {
+            key.push(8); // separates two paths; octants are limited to 0..=7
+            key.extend_from_slice(after.octants());
+        }
+        if let Some(page) = self.pages.get(&key)? {
+            self.hits += 1;
+            return Ok(page);
+        }
+        let page = if prefix.octants().first() == Some(&1) {
+            tx.scan_page_prefetched(prefix, after, 128).await?
+        } else {
+            tx.scan_page(prefix, after, 128).await?
+        };
+        self.pages.insert(key, page.clone())?;
+        self.reads += 1;
+        Ok(page)
+    }
+
+    async fn exists(&mut self, tx: &mut Transaction, path: &OctreePath) -> SharedResult<bool> {
+        if let Some(present) = self.presence.get(path)? {
+            return Ok(present);
+        }
+        let present = tx.directory_exists(path).await?;
+        self.presence.insert(path.clone(), present)?;
+        Ok(present)
+    }
+
+    async fn header(&mut self, ws: &mut Working, cid: &ContentId) -> SharedResult<BlockHeader> {
+        if let Some(header) = self.headers.get(cid)? {
+            return Ok(header);
+        }
+        let header: BlockHeader = ws
+            .tx
+            .blob_limited(cid, ws.remaining().min(MAX_INDEX_RECORD_BYTES))
+            .await?;
+        ws.charge(&header)?;
+        self.headers.insert(cid.clone(), header.clone())?;
+        Ok(header)
+    }
+
+    pub(super) fn page_reads(&self) -> usize {
+        self.reads
+    }
+
+    pub(super) fn page_hits(&self) -> usize {
+        self.hits
     }
 }

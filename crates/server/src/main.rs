@@ -658,9 +658,17 @@ async fn main() -> Result<()> {
                 if serve {
                     rest.pop();
                 }
+                let seed = rest
+                    .last()
+                    .and_then(|s| s.strip_prefix("--seed-local-id="))
+                    .map(str::parse)
+                    .transpose()?;
+                if seed.is_some() {
+                    rest.pop();
+                }
                 anyhow::ensure!(
                     rest.len() <= 1,
-                    "Usage: ergo-server shared-profile-dependencies WORLD_ID ASSEMBLY_ID [SECONDS] [--serve]"
+                    "Usage: ergo-server shared-profile-dependencies WORLD_ID ASSEMBLY_ID [SECONDS] [--seed-local-id=ID] [--serve]"
                 );
                 let seconds = rest.first().map(|s| s.parse()).transpose()?.unwrap_or(120);
                 if serve {
@@ -676,7 +684,9 @@ async fn main() -> Result<()> {
                 println!(
                     "{}",
                     serde_json::to_string_pretty(
-                        &shared.profile_dependencies(&id, &assembly, seconds).await?
+                        &shared
+                            .profile_dependencies(&id, &assembly, seconds, seed)
+                            .await?
                     )?
                 );
                 if serve {
