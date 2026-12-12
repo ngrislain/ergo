@@ -4,7 +4,7 @@ use futures::{StreamExt, TryStreamExt};
 
 /// Packing may change only /3/2 (read pages) and /5 (allocated-cell headers).
 /// Compare the other Merkle subtrees without downloading every model payload.
-async fn canonical_basis(snapshot: &Snapshot) -> Result<ContentId> {
+pub(super) async fn canonical_basis(snapshot: &Snapshot) -> Result<ContentId> {
     let prefixes = [
         vec![0],
         vec![1],

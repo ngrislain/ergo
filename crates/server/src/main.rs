@@ -745,6 +745,34 @@ async fn main() -> Result<()> {
                     serde_json::to_string_pretty(&shared.pack_world(&id, option.is_some()).await?)?
                 );
             }
+            "shared-migrate-neighbors" => {
+                let usage = "Usage: ergo-server shared-migrate-neighbors WORLD_ID [--check | --resume-after X,Y,Z HEAD]";
+                let option = args.next();
+                let resume = match option.as_deref() {
+                    None | Some("--check") => None,
+                    Some("--resume-after") => {
+                        let coord: [i64; 3] = args
+                            .next()
+                            .context(usage)?
+                            .split(',')
+                            .map(str::parse)
+                            .collect::<std::result::Result<Vec<_>, _>>()?
+                            .try_into()
+                            .map_err(|_| anyhow::anyhow!("{usage}"))?;
+                        Some((coord, args.next().context(usage)?.parse()?))
+                    }
+                    _ => anyhow::bail!("{usage}"),
+                };
+                anyhow::ensure!(args.next().is_none(), "{usage}");
+                let report = shared
+                    .migrate_neighbors(&id, option.as_deref() == Some("--check"), resume)
+                    .await?;
+                println!("{}", serde_json::to_string_pretty(&report)?);
+                anyhow::ensure!(
+                    report["remaining_cells_complete"] == true,
+                    "Neighbor migration is incomplete"
+                );
+            }
             "shared-pack-block" => {
                 let mut coord = [0i64; 3];
                 for value in &mut coord {

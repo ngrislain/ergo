@@ -359,7 +359,9 @@ pub(super) fn pump(handle: Handle) {
                     ergo_world::authoring::Delta::between(before, &scene, &binding.versions)?;
                 json!({"base":base,"delta":delta})
             } else {
-                json!({"base":base,"scene":scene})
+                let neighbor_hints =
+                    ergo_world::authoring::propose_neighbors(&scene.bricks, &scene.bricks);
+                json!({"base":base,"scene":scene,"neighbor_hints":neighbor_hints})
             };
             let request = if binding.is_some() {
                 Request::patch(&url)

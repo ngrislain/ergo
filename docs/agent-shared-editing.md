@@ -228,6 +228,13 @@ profile, not tool arguments: `audit.actor` is stable; `audit.actor_name` is the
 display name at acceptance. Names are authenticated attribution, not unique
 usernames or a personal cryptographic signature.
 
+Browser and native MCP submissions include `neighbor_hints`: directed pairs of
+assembly-local brick IDs computed from resident geometry. Sparse edits supply
+edges from changed pieces; imports can supply edges from the whole model. The
+server resolves IDs against the staged assembly and checks them against its own
+spatial graph. Omissions and incorrect pairs cannot change the affected set.
+The edit response still reports the server's structural validation.
+
 - Invalid MCP edits restore the preceding accepted cache; no successful shared
   mutation is reported. The browser can retain a clearly labeled **Preview only**
   proposal for inspection/correction, but does not call it saved.

@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### Added
+
+- Persist verified spatial neighbor edges under the existing cell octree. MCP
+  and browser edits and imports send bounded neighbor hints. Add a resumable
+  whole-world neighbor backfill and coverage check.
+
 ## [v0.9.0] — 2026-12-10
 
 ### Added

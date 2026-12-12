@@ -19,6 +19,7 @@ mod joints;
 mod load_checkpoint;
 mod metadata_cache;
 mod model;
+mod neighbors;
 pub(crate) mod pacing;
 mod paged;
 mod part_inventory;
@@ -427,11 +428,22 @@ impl SharedWorlds {
             metadata,
         })
     }
+    #[cfg(test)]
     pub async fn import(
         &self,
         id: &str,
         actor: &str,
+        request: ImportRequest,
+    ) -> SharedResult<Imported> {
+        self.import_with_neighbors(id, actor, request, &[]).await
+    }
+
+    async fn import_with_neighbors(
+        &self,
+        id: &str,
+        actor: &str,
         mut request: ImportRequest,
+        neighbor_hints: &[[u32; 2]],
     ) -> SharedResult<Imported> {
         let started = std::time::Instant::now();
         tracing::info!(
@@ -569,8 +581,20 @@ impl SharedWorlds {
             "Checking bounded assembly import"
         );
         ws.flush_rules(&BTreeSet::from([assembly.clone()])).await?;
-        let affected = ws.discover(&changed).await?;
+        ergo_world::authoring::validate_neighbor_hints(
+            neighbor_hints,
+            &pieces.keys().copied().collect(),
+        )?;
+        let proposed = neighbor_hints
+            .iter()
+            .filter_map(|[a, b]| Some((pieces.get(a)?.clone(), pieces.get(b)?.clone())))
+            .collect::<Vec<_>>();
+        ws.flush_bulk().await?;
+        let mut graph = neighbors::Discovery::default();
+        let affected = ws.discover_indexed(&changed, &mut graph).await?;
+        graph.verify_hints(&mut ws, &proposed).await?;
         let report = ws.validate(&affected).await?;
+        graph.save(&mut ws).await?;
         tracing::info!(
             world = id,
             elapsed_s = started.elapsed().as_secs(),
@@ -1040,13 +1064,25 @@ async fn head(
             .await?,
     ))
 }
+#[derive(Deserialize)]
+struct ImportWithNeighbors {
+    #[serde(flatten)]
+    request: ImportRequest,
+    #[serde(default)]
+    neighbor_hints: Vec<[u32; 2]>,
+}
+
 async fn import(
     State(s): State<AppState>,
     h: HeaderMap,
     Path(id): Path<String>,
-    Json(body): Json<ImportRequest>,
+    Json(body): Json<ImportWithNeighbors>,
 ) -> SharedResult<Json<Imported>> {
-    Ok(Json(s.shared.import(&id, &publisher(&s, &h)?, body).await?))
+    Ok(Json(
+        s.shared
+            .import_with_neighbors(&id, &publisher(&s, &h)?, body.request, &body.neighbor_hints)
+            .await?,
+    ))
 }
 async fn commit(
     State(s): State<AppState>,

@@ -270,7 +270,8 @@ impl SharedWorlds {
             }
         }
         progress.advance("discover_before");
-        let before = ws.discover(&seeds).await?;
+        let mut graph = super::neighbors::Discovery::default();
+        let before = ws.discover_indexed(&seeds, &mut graph).await?;
         tracing::info!(
             seeds = seeds.len(),
             affected = before.len(),
@@ -278,6 +279,7 @@ impl SharedWorlds {
         );
         progress.advance("stage_delta");
         let mut changed = BTreeSet::new();
+        let mut proposed_edges = Vec::new();
         let mut results = Vec::new();
         let actor_name = self.actor_name(actor).await?;
         let mut any = false;
@@ -431,6 +433,13 @@ impl SharedWorlds {
                 rules.name = name;
             }
             rules.validate()?;
+            for [a, b] in delta.neighbor_hints {
+                // IDs supplied by the client are assembly-local. Resolve them
+                // only after staging, when newly allocated births are known.
+                if let (Some(source), Some(peer)) = (rules.pieces.get(&a), rules.pieces.get(&b)) {
+                    proposed_edges.push((source.clone(), peer.clone()));
+                }
+            }
             let referenced = rule_references(&rules)?;
             for global in &referenced {
                 let piece = ws.piece(global).await?.ok_or_else(SharedError::missing)?;
@@ -448,11 +457,14 @@ impl SharedWorlds {
         }
         ensure!(any, "No shared changes");
         ws.flush_rules(&assemblies).await?;
+        ws.flush_bulk().await?;
         ws.reset_dependencies()?;
         seeds.extend(before);
         seeds.extend(changed.iter().cloned());
         progress.advance("discover_after");
-        let affected = ws.discover(&seeds).await?;
+        graph.apply_changes(&mut ws, &changed).await?;
+        let affected = ws.discover_indexed(&seeds, &mut graph).await?;
+        graph.verify_hints(&mut ws, &proposed_edges).await?;
         tracing::info!(
             changed = changed.len(),
             affected = affected.len(),
@@ -461,6 +473,8 @@ impl SharedWorlds {
         progress.advance("validate");
         let report = ws.validate(&affected).await?;
         progress.advance("prepare");
+        let graph_cells = graph.save(&mut ws).await?;
+        tracing::info!(graph_cells, "Verified neighbor cells staged");
         self.advertise_blocks(id, ws.metadata.geo, &ws.new_blocks)
             .await?;
         let prepared = self

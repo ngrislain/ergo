@@ -52,7 +52,8 @@ assembly headers keyed by aliases and stored meshes whose vertex stream differs
 from the library's. It never changes the head.
 
 Supported operator commands include `shared-part-inventory`, `shared-maintenance-status`, `shared-gc`,
-`shared-prune`, `shared-compact`, `shared-warm-view`, `shared-pack-world`, current-format namespace migration and current
+`shared-prune`, `shared-compact`, `shared-warm-view`, `shared-pack-world`,
+`shared-migrate-neighbors`, current-format namespace migration and current
 history installation. They have no public HTTP mutation endpoint. See
 [the runbook](operations.md).
 
@@ -120,6 +121,33 @@ normal authorized read path; no origin-wide deletion or asset-cache flush is
 needed. A retained historical snapshot remains valid for its own revision and
 never aliases the new current root. Warm frequently visited regions **after** the
 last pack to avoid invalidating each warm-up with the next storage commit.
+
+### Verified neighbor backfill
+
+Use the same world and storage configuration as whole-world packing. First
+require `shared-pack-world WORLD_ID --check` to report `fully_packed: true`.
+Then, during a controlled write window, run:
+
+```sh
+target/release/ergo-server shared-migrate-neighbors "$ERGO_COMMON_WORLD_ID"
+target/release/ergo-server shared-migrate-neighbors "$ERGO_COMMON_WORLD_ID" --check
+```
+
+This visits the complete allocated-cell directory and checks a verified
+neighbor row for every live brick in its owning cell. Only missing or stale
+rows are rebuilt. Each storage-only commit writes one cell under `/3/3`, using
+the same octree partition as the geometry. Both commands verify that canonical
+data and packed geometry remain identical. Piece IDs, poses, rules, physics
+settings, and retained revisions are unchanged.
+
+Before rollout require `fully_migrated: true` on the second command, with the
+same canonical fingerprint. `--check` writes nothing and exits nonzero for
+incomplete coverage. If a cell cannot be verified within the limits or the head
+changes concurrently, stop the rollout; earlier accepted cells remain valid
+and a rerun skips them. After interruption, once the accepted head matches the
+last completed receipt, `--resume-after X,Y,Z HEAD` starts at the next cell in
+octree order. This mode reports the remaining range; use a separate whole-world
+`--check` to verify the final coverage.
 
 #### Release gate for the packed-cell lookup
 
