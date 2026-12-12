@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [v0.10.0] — 2026-12-12
+
 ### Added
 
 - Persist verified spatial neighbor edges under the existing cell octree. MCP
@@ -684,7 +686,8 @@ Billing-provider automation, exact global nearest-neighbor search, and optical
 material simulation remain future work. Live cloud deployment is separate from
 the repository's mocked infrastructure and isolated application checks.
 
-[Unreleased]: https://github.com/ngrislain/ergo/compare/v0.9.0...HEAD
+[Unreleased]: https://github.com/ngrislain/ergo/compare/v0.10.0...HEAD
+[v0.10.0]: https://github.com/ngrislain/ergo/compare/v0.9.0...v0.10.0
 [v0.9.0]: https://github.com/ngrislain/ergo/compare/v0.8.1...v0.9.0
 [v0.8.1]: https://github.com/ngrislain/ergo/compare/v0.8.0...v0.8.1
 [v0.8.0]: https://github.com/ngrislain/ergo/compare/9db1c8927de1cba128f531de1c9bf82950b4bf42...v0.8.0
