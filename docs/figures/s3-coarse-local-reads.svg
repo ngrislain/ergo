@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1120" height="704" viewBox="0 0 1120 704" role="img" aria-labelledby="title desc">
   <title id="title">Use coarse S3 reads for regions and exact indexes for edits</title>
-  <desc id="desc">The browser uses packed pages and builds a resident octree. MCP position lookup uses a bounded disk cache of sorted physical bounds keyed by the packed cell's subtree hash. ID reads use membership; edit validation uses canonical spatial and rules indexes.</desc>
+  <desc id="desc">The browser uses packed pages and builds a resident octree. MCP position lookup caches sorted physical bounds. Edits reuse verified neighbor rows stored under the same cell octree and validate the complete affected domain.</desc>
   <defs>
     <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10Z" fill="#547184"/></marker>
     <style>text{font-family:Arial,sans-serif;fill:#21394a}.title{font-size:30px;font-weight:700}.label{font-size:18px;font-weight:700}.body{font-size:15px}.sub{font-size:15px;fill:#446174}.arrow{fill:none;stroke:#547184;stroke-width:1.7;marker-end:url(#arrow)}</style>
@@ -30,7 +30,7 @@
 
   <rect x="40" y="333" width="1040" height="58" rx="6" fill="#f6ebe5"/>
   <text x="58" y="358" class="label">Validate and publish edits</text><text x="58" y="379" class="sub">In use</text>
-  <text x="372" y="358" class="body">Fine spatial references, canonical pieces,</text><text x="372" y="379" class="body">membership, constraints and joints.</text>
+  <text x="372" y="358" class="body">Cell octree → verified neighbor rows,</text><text x="372" y="379" class="body">watched geometry, membership and joints.</text>
   <text x="750" y="358" class="body">Validated against the affected domain,</text><text x="750" y="379" class="body">not whatever happens to be cached.</text>
 
   <text x="40" y="435" class="label">MCP lookup: read packed cells, cache their derived index</text>

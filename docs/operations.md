@@ -111,7 +111,9 @@ requests' pins. Run a fresh process for a cold process-cache comparison. Concurr
 accepted edits do not change the pinned diagnostic revision.
 
 With `--seed-local-id=ID`, the command loads the chosen member and exercises the
-ordinary pre-edit closure, without warming all members or simulating the edit.
+indexed pre-edit closure, without warming all members or simulating the edit.
+The report distinguishes reused neighbor rows, rebuilt rows, and loaded or
+watched cells. This command never saves graph rows it computes.
 Use it to isolate discovery before an end-to-end staging replay with the same
 CPU and memory limits as production. Compare the old and new closure counts,
 phase times, spatial pages read and reused, store-cache counters, and scratch

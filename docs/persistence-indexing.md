@@ -121,14 +121,39 @@ Packing trades storage and some overfetch for fewer remote requests. That matter
 for a region read: walking a fine remote index can require many dependent GETs
 before the reader has enough data to answer, even when each response is small.
 When only an assembly or piece ID is needed, follow its identity index rather
-than downloading a region. The fine index also remains authoritative for edit
-dependencies, where permissions, staged edits and concurrent changes matter.
+than downloading a region. The fine index is available when a complete packed
+cell is unavailable.
 
 The [packed geometry stream](operations.md#profile-bulk-geometry-without-solving)
 lets an operator read bounded pages from explicit cells at one revision without
 materializing a browser packet or reading mesh vertices. It uses the same
 packed read projection and limits concurrent page reads to eight. It is an
 input for client experiments, not proof of a complete mechanical domain.
+
+### Verified neighbor graph
+
+`/3/3` mirrors the same signed-coordinate octree as the canonical spatial
+index and packed geometry. A coarse region is the same octree prefix in each
+branch. Its Merkle subtree summarizes which descendant graph cells changed.
+At the 128-unit cell level, each source piece keeps one directed neighbor row
+in its first ordered replica cell. Edges may point to any global piece ID
+across cell and assembly boundaries. These are conservative spatial neighbors,
+not inferred joints, supported loads, or a physics certificate.
+Dense cells encode their rows using one shared ID dictionary at the same
+octree leaf, rather than repeating a global ID for every edge.
+
+Each graph cell pins the frozen model plus the packed geometry and directory
+versions of every cell its rows searched, including empty ones. The authoring
+transaction verifies those versions before using a row. Missing rows are
+computed against complete packed cells and their local octrees; a cell that
+cannot be loaded within working limits uses the exact spatial query for that
+edit and is not marked migrated. Staged geometry changes update incident edges.
+Verified rows are stored only in the same head CAS that accepts the edit. A
+whole-cell predicate can conflict with an independent change in that cell.
+If another write path changes geometry without updating a row, its old version
+no longer matches and the row is rebuilt when needed.
+The [backfill and coverage check](storage-operations.md#verified-neighbor-backfill)
+walk every allocated cell without modifying any canonical model.
 
 The browser caches completed region packets locally and builds a resident octree.
 For MCP position lookup, the server builds a per-cell index of physical bounds

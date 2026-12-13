@@ -59,6 +59,94 @@ pub struct Delta {
     pub expected_groups: BTreeMap<u32, String>,
     #[serde(default)]
     pub remove_groups: Vec<u32>,
+    /// Directed broad-phase neighbors proposed from the client's resident geometry.
+    /// Unloaded members and neighbors in other assemblies are discovered by the server.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub neighbor_hints: Vec<[u32; 2]>,
+}
+
+/// Envelope used by shared dependency discovery. The tolerance is frozen by the
+/// world, so client hints use the minimum envelope that every world searches.
+pub fn neighbor_envelope(brick: &Brick, position_tolerance: f64) -> crate::Aabb {
+    crate::attachments::bounds(brick).expanded(
+        position_tolerance.max(crate::constraints::INFERRED_JOINT_HALO)
+            + crate::attachments::PORT_OVERHANG,
+    )
+}
+
+/// Propose bounded directed edges from an edit or import to its resident peers.
+pub fn propose_neighbors<'a>(
+    scene: &[Brick],
+    sources: impl IntoIterator<Item = &'a Brick>,
+) -> Vec<[u32; 2]> {
+    let Ok(cells) = crate::partition(scene) else {
+        return Vec::new();
+    };
+    let mut indices = BTreeMap::new();
+    let mut hints = Vec::new();
+    'sources: for brick in sources {
+        let envelope = neighbor_envelope(brick, 0.);
+        let Some(covered) = neighbor_cells(envelope, 512) else {
+            continue;
+        };
+        let mut peers = BTreeSet::new();
+        for coord in covered {
+            if let Some(cell) = cells.get(&coord) {
+                let index = indices.entry(coord).or_insert_with(|| {
+                    crate::spatial::Octree::new(cell.bricks.iter().map(|b| b.bounds).collect())
+                });
+                peers.extend(index.query(envelope).into_iter().map(|i| cell.bricks[i].id));
+            }
+        }
+        peers.remove(&brick.id);
+        for peer in peers {
+            hints.push([brick.id, peer]);
+            if hints.len() == 65_536 {
+                break 'sources;
+            }
+        }
+    }
+    hints.sort_unstable();
+    hints
+}
+
+/// Inclusive cell coverage for a search envelope. A query on a boundary must
+/// consider the cell on either side covered by that envelope.
+pub fn neighbor_cells(bounds: crate::Aabb, limit: usize) -> Option<Vec<crate::BlockCoord>> {
+    let a = crate::coordinates::public(bounds.min);
+    let b = crate::coordinates::public(bounds.max);
+    let lo = (a.min(b) / crate::BLOCK_SIZE).floor();
+    let hi = (a.max(b) / crate::BLOCK_SIZE).floor();
+    let lo = lo.to_array().map(|axis| axis as i64);
+    let hi = hi.to_array().map(|axis| axis as i64);
+    let count = (0..3).try_fold(1i128, |count, i| {
+        count.checked_mul(i128::from(hi[i]) - i128::from(lo[i]) + 1)
+    })?;
+    if count > limit as i128 {
+        return None;
+    }
+    let mut cells = Vec::with_capacity(count as usize);
+    for x in lo[0]..=hi[0] {
+        for y in lo[1]..=hi[1] {
+            for z in lo[2]..=hi[2] {
+                cells.push([x, y, z].into());
+            }
+        }
+    }
+    Some(cells)
+}
+
+/// Reject malformed, duplicate or unbounded proposals before resolving local IDs.
+pub fn validate_neighbor_hints(hints: &[[u32; 2]], sources: &BTreeSet<u32>) -> Result<()> {
+    ensure!(
+        hints.len() <= 65_536
+            && hints.windows(2).all(|pair| pair[0] < pair[1])
+            && hints
+                .iter()
+                .all(|[a, b]| a != b && *b > 0 && sources.contains(a)),
+        "Invalid or oversized proposed neighbor edges"
+    );
+    Ok(())
 }
 
 fn same<T: Serialize>(a: &T, b: &T) -> Result<bool> {
@@ -142,6 +230,11 @@ impl Delta {
             .collect();
         let old_g: BTreeMap<_, _> = before.groups.iter().map(|g| (g.id, g)).collect();
         let new_g: BTreeSet<_> = after.groups.iter().map(|g| g.id).collect();
+        let neighbor_hints = if upsert.is_empty() {
+            Vec::new()
+        } else {
+            propose_neighbors(&after.bricks, &upsert)
+        };
         Ok(Self {
             format: FORMAT.into(),
             schema: crate::SCHEMA_VERSION,
@@ -188,6 +281,7 @@ impl Delta {
                 .filter(|id| !new_g.contains(id))
                 .copied()
                 .collect(),
+            neighbor_hints,
         })
     }
 
@@ -209,6 +303,8 @@ impl Delta {
             self.expected.keys().all(|id| ids.contains(id)),
             "Unused piece precondition"
         );
+        let upserts: BTreeSet<_> = self.upsert.iter().map(|b| b.id).collect();
+        validate_neighbor_hints(&self.neighbor_hints, &upserts)?;
         let mut pairs = BTreeSet::new();
         ensure!(
             self.joints

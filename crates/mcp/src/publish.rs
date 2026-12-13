@@ -439,11 +439,12 @@ impl Publisher {
         details["phase"] = json!("import_assembly");
         details["publication_state"] = json!("unknown");
         details["published"] = Value::Null;
+        let neighbor_hints = ergo_world::authoring::propose_neighbors(&scene.bricks, &scene.bricks);
         let imported = self
             .request(
                 Method::POST,
                 &format!("/api/shared-worlds/{world}/assemblies"),
-                Some(json!({"base":base,"scene":scene})),
+                Some(json!({"base":base,"scene":scene,"neighbor_hints":neighbor_hints})),
             )
             .await?;
         ensure!(

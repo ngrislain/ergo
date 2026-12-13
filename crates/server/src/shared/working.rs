@@ -222,6 +222,18 @@ impl Working {
         self.pieces.insert(id.clone(), piece.clone())?;
         Ok(piece)
     }
+    /// Reuse a posed record from a transaction-observed packed cell. Existing
+    /// cache entries include staged writes and removals and always win.
+    pub(super) fn cache_projected_piece(&mut self, piece: Piece) -> SharedResult<()> {
+        if !self.pieces.contains_key(&piece.id)? {
+            if self.pieces.len() >= self.limits.pieces {
+                return Err(SharedError::working_limit("piece/dependency budget"));
+            }
+            self.charge(&piece)?;
+            self.pieces.insert(piece.id.clone(), Some(piece))?;
+        }
+        Ok(())
+    }
     pub(super) async fn prefetch_pieces(&self, ids: Vec<ContentId>) {
         let paths = ids
             .into_iter()
@@ -466,7 +478,16 @@ impl Working {
         &mut self,
         seeds: &BTreeSet<ContentId>,
     ) -> SharedResult<BTreeSet<ContentId>> {
-        self.discover_from(seeds, BTreeSet::new()).await
+        self.discover_from(seeds, BTreeSet::new(), None).await
+    }
+
+    pub(super) async fn discover_indexed(
+        &mut self,
+        seeds: &BTreeSet<ContentId>,
+        graph: &mut super::neighbors::Discovery,
+    ) -> SharedResult<BTreeSet<ContentId>> {
+        self.discover_from(seeds, BTreeSet::new(), Some(graph))
+            .await
     }
     /// Dependency closure of every member of whole assemblies, plus `known`
     /// pieces already in the closure (whose own neighbours are already in it).
@@ -517,12 +538,13 @@ impl Working {
             }
         }
         frontier.retain(|id| !visited.contains(id));
-        self.discover_from(&frontier, visited).await
+        self.discover_from(&frontier, visited, None).await
     }
     async fn discover_from(
         &mut self,
         seeds: &BTreeSet<ContentId>,
         known: BTreeSet<ContentId>,
+        mut graph: Option<&mut super::neighbors::Discovery>,
     ) -> SharedResult<BTreeSet<ContentId>> {
         let mut visited = self.tx.local_map::<ContentId, ()>()?;
         let mut stack = self.tx.local_map::<ContentId, ()>()?;
@@ -544,11 +566,6 @@ impl Working {
             timings: BTreeMap::new(),
         });
         let mut next_progress = 1024;
-        let halo = self
-            .model
-            .tolerances
-            .position_brick_units
-            .max(INFERRED_JOINT_HALO);
         while !stack.is_empty() {
             let mut wave = Vec::with_capacity(READ_CONCURRENCY);
             for _ in 0..READ_CONCURRENCY {
@@ -589,15 +606,28 @@ impl Working {
                     }
                 }
                 self.discovery_phase("meshes");
-                bounds.push(
-                    ergo_world::attachments::bounds(&self.brick(&piece, 1).await?)
-                        .expanded(halo + ergo_world::attachments::PORT_OVERHANG),
+                let brick = self.brick(&piece, 1).await?;
+                let envelope = ergo_world::authoring::neighbor_envelope(
+                    &brick,
+                    self.model.tolerances.position_brick_units,
                 );
+                if let Some(graph) = graph.as_deref_mut() {
+                    self.discovery_phase("spatial_neighbor_graph");
+                    for peer in graph.peers(self, &piece, envelope).await? {
+                        if !visited.contains_key(&peer)? {
+                            stack.insert(peer, ())?;
+                        }
+                    }
+                } else {
+                    bounds.push(envelope);
+                }
             }
             self.discovery_phase("spatial_neighbors");
-            for peer in self.spatial_wave(&bounds, &mut spatial).await? {
-                if !visited.contains_key(&peer)? {
-                    stack.insert(peer, ())?;
+            if !bounds.is_empty() {
+                for peer in self.spatial_wave(&bounds, &mut spatial).await? {
+                    if !visited.contains_key(&peer)? {
+                        stack.insert(peer, ())?;
+                    }
                 }
             }
             let progress = self.discovery.as_mut().unwrap();

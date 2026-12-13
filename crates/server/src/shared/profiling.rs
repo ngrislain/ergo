@@ -70,13 +70,16 @@ impl SharedWorlds {
         let started = std::time::Instant::now();
         let mut rules_ms = None;
         let mut prefetch_ms = None;
+        let mut graph = super::neighbors::Discovery::default();
         let result = tokio::time::timeout(std::time::Duration::from_secs(seconds), async {
             let rules = ws.rules(assembly).await?;
             rules_ms = Some(started.elapsed().as_millis());
             if let Some(local_id) = seed {
                 let id = rules.pieces.get(&local_id).context("Missing seed member")?;
                 ws.piece(id).await?.ok_or_else(SharedError::missing)?;
-                return ws.discover(&BTreeSet::from([id.clone()])).await;
+                return ws
+                    .discover_indexed(&BTreeSet::from([id.clone()]), &mut graph)
+                    .await;
             }
             let seeds = rules.pieces.values().cloned().collect::<BTreeSet<_>>();
             ws.prefetch_pieces(seeds.iter().cloned().collect()).await;
@@ -92,7 +95,8 @@ impl SharedWorlds {
         let report = serde_json::json!({"read_only":true,"published":false,"authoritative_validation":false,
             "world":id,"assembly":assembly,"revision":revision,"seed_local_id":seed,"complete":complete,"timed_out":timed_out,
             "error":error,"affected_pieces":affected,"loaded_pieces":ws.pieces.len(),"loaded_cbor_bytes":ws.loaded_bytes,
-            "elapsed_milliseconds":started.elapsed().as_millis(),"rules_milliseconds":rules_ms,"prefetch_milliseconds":prefetch_ms,"discovery":ws.discovery_report(),"scratch_bytes":ws.tx.spill_database_bytes().ok(),"cache":repo.cache_stats(),"profile_piece_limit":limits.pieces,"profile_byte_limit":limits.bytes});
+            "elapsed_milliseconds":started.elapsed().as_millis(),"rules_milliseconds":rules_ms,"prefetch_milliseconds":prefetch_ms,"discovery":ws.discovery_report(),
+            "neighbor_graph": seed.map(|_| graph.profile()), "scratch_bytes":ws.tx.spill_database_bytes().ok(),"cache":repo.cache_stats(),"profile_piece_limit":limits.pieces,"profile_byte_limit":limits.bytes});
         ws.tx.close().await?;
         snapshot.close().await?;
         Ok(report)

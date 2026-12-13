@@ -1124,6 +1124,176 @@ async fn spatial_batches_cross_blocks_reuse_pages_and_read_staged_changes() {
 }
 
 #[tokio::test]
+async fn spatial_neighbor_migration_and_sparse_edits_follow_the_same_cells() {
+    let service = service();
+    let mut source = scene(127.);
+    let mut demo = ergo_world::demo::Demo::new();
+    demo.add("3003", 4, 127., 0., 100.);
+    demo.add("3003", 4, 129., 0., 100.);
+    demo.add("3003", 4, 140., 0., 100.);
+    source.bricks = demo.bricks;
+    source.meshes = demo.meshes;
+    let (head, imported) = seeded(&service, source.clone()).await;
+    let repo = service.repo(&head.id).unwrap();
+    let mut tx = repo.begin("main").await.unwrap();
+    tx.remove(&OctreePath::new(vec![3, 3]).unwrap())
+        .await
+        .unwrap();
+    let old = tx
+        .commit(
+            "alice",
+            "Fixture without neighbor graph",
+            CommitOptions::default(),
+        )
+        .await
+        .unwrap()
+        .snapshot;
+    let old_revision = old.id().clone();
+    old.close().await.unwrap();
+
+    let check = service
+        .migrate_neighbors(&head.id, true, None)
+        .await
+        .unwrap();
+    assert_eq!(check["fully_migrated"], false);
+    assert_eq!(check["revision"], old_revision.as_str());
+    let backfill = service
+        .migrate_neighbors(&head.id, false, None)
+        .await
+        .unwrap();
+    assert_eq!(backfill["fully_migrated"], true);
+    let migrated: ContentId = serde_json::from_value(backfill["revision"].clone()).unwrap();
+    let check = service
+        .migrate_neighbors(&head.id, false, None)
+        .await
+        .unwrap();
+    assert_eq!(check["rebuilt_cells"], 0);
+    assert_eq!(check["revision"], migrated.as_str());
+
+    let first = imported.pieces[&1].clone();
+    let second = imported.pieces[&2].clone();
+    let third = imported.pieces[&3].clone();
+    let mut ws = service.working(&head.id, "alice", &migrated).await.unwrap();
+    let before = ws.discover(&BTreeSet::from([first.clone()])).await.unwrap();
+    let mut graph = neighbors::Discovery::default();
+    let indexed = ws
+        .discover_indexed(&BTreeSet::from([first.clone()]), &mut graph)
+        .await
+        .unwrap();
+    assert_eq!(indexed, before);
+    assert!(indexed.contains(&second));
+    assert!(!indexed.contains(&third));
+    let first_record = ws.piece(&first).await.unwrap().unwrap();
+    let home = *first_record.replicas.first().unwrap();
+    assert_eq!(
+        &neighbors::path(home).octants()[2..],
+        &address::block_path(home).octants()[1..],
+    );
+    assert!(
+        service
+            .migrate_neighbors(&head.id, false, Some((home.into(), old_revision)),)
+            .await
+            .is_err()
+    );
+    let resumed = service
+        .migrate_neighbors(&head.id, false, Some((home.into(), migrated.clone())))
+        .await
+        .unwrap();
+    assert_eq!(resumed["remaining_cells_complete"], true);
+    assert_eq!(resumed["fully_migrated"], false);
+    assert_eq!(resumed["rebuilt_cells"], 0);
+    assert_ne!(
+        home,
+        *ws.piece(&second)
+            .await
+            .unwrap()
+            .unwrap()
+            .replicas
+            .first()
+            .unwrap()
+    );
+    ws.tx.close().await.unwrap();
+
+    let mut after = source.clone();
+    after.bricks[0].translated(glam::DVec3::new(-8., 0., 0.));
+    let versions = BTreeMap::from([(1, ergo_world::authoring::version(&first_record).unwrap())]);
+    let mut delta = ergo_world::authoring::Delta::between(&source, &after, &versions).unwrap();
+    assert!(delta.neighbor_hints.is_empty());
+    delta.neighbor_hints.push([1, 3]); // Geometrically false client claim.
+    let accepted = service
+        .edit_assembly(
+            &head.id,
+            "alice",
+            &imported.assembly,
+            edits::EditRequest {
+                base: migrated,
+                delta,
+            },
+        )
+        .await
+        .unwrap()
+        .accepted;
+    assert!(accepted.audit.affected_pieces.contains(&second));
+    assert!(!accepted.audit.affected_pieces.contains(&third));
+    let mut ws = service
+        .working(&head.id, "alice", &accepted.revision)
+        .await
+        .unwrap();
+    let mut graph = neighbors::Discovery::default();
+    let affected = ws
+        .discover_indexed(&BTreeSet::from([first.clone()]), &mut graph)
+        .await
+        .unwrap();
+    assert_eq!(affected, BTreeSet::from([first]));
+    assert_eq!(
+        service
+            .migrate_neighbors(&head.id, true, None)
+            .await
+            .unwrap()["fully_migrated"],
+        true
+    );
+    ws.tx.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn spatial_neighbor_graph_watches_an_empty_cell_for_new_neighbors() {
+    let service = service();
+    let mut source = scene(127.);
+    source.bricks.truncate(1);
+    let (head, first) = seeded(&service, source).await;
+    let seed = first.pieces[&1].clone();
+    let mut ws = service
+        .working(&head.id, "alice", &head.revision)
+        .await
+        .unwrap();
+    let mut graph = neighbors::Discovery::default();
+    let seeds = BTreeSet::from([seed]);
+    assert_eq!(
+        ws.discover_indexed(&seeds, &mut graph).await.unwrap(),
+        seeds
+    );
+
+    let mut addition = scene(129.);
+    addition.bricks.truncate(1);
+    service
+        .import(
+            &head.id,
+            "alice",
+            ImportRequest {
+                base: head.revision,
+                scene: addition,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        ws.tx.refresh().await,
+        Err(ergo_transactions::Error::Conflict { .. })
+    ));
+    ws.tx.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn dependency_profile_reports_a_read_only_closure_without_publishing() {
     let service = service();
     let (head, imported) = seeded(&service, scene(10.)).await;
@@ -1145,7 +1315,8 @@ async fn dependency_profile_reports_a_read_only_closure_without_publishing() {
         .unwrap();
     assert_eq!(sparse["seed_local_id"], 1);
     assert_eq!(sparse["affected_pieces"], 1);
-    assert!(sparse["discovery"]["spatial_pages"].as_u64().unwrap() > 0);
+    assert_eq!(sparse["neighbor_graph"]["rows_reused"], 1);
+    assert_eq!(sparse["neighbor_graph"]["rows_built"], 0);
     assert!(sparse["scratch_bytes"].as_u64().unwrap() > 0);
     assert_eq!(sparse["revision"], report["revision"]);
     let workspace = service

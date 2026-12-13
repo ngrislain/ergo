@@ -227,6 +227,57 @@ async fn read_pages(
     Ok(())
 }
 
+/// Read complete packed geometry through the editor's transaction. In
+/// particular, a concurrent insertion into an empty cell must conflict.
+pub(super) async fn working_block(
+    tx: &mut ergo_transactions::Transaction,
+    coord: BlockCoord,
+    piece_limit: usize,
+    byte_limit: usize,
+) -> SharedResult<Option<Vec<Piece>>> {
+    let header = tx
+        .get_limited::<spatial::BlockHeader>(&spatial::directory(coord), 4096)
+        .await?;
+    let Some(header) = header else {
+        return Ok(Some(Vec::new()));
+    };
+    ensure!(header.coord == coord, "Block directory mismatch");
+    if !header.packed {
+        return Ok(None);
+    }
+    let mut pieces = Vec::new();
+    let mut bytes = 0usize;
+    let mut after = None;
+    loop {
+        let page = tx
+            .scan_page_prefetched(&block_path(coord), after.as_ref(), 64)
+            .await?;
+        let read = &*tx;
+        let mut pages = futures::stream::iter(page.leaves)
+            .map(|(path, cid)| async move {
+                let page: Page = read.blob_limited(&cid, PAGE_BYTES).await?;
+                page.check(coord)?;
+                ensure!(
+                    page_path(coord, page.shard) == path,
+                    "Spatial page path mismatch"
+                );
+                Ok::<_, SharedError>(page)
+            })
+            .buffered(8);
+        while let Some(page) = pages.try_next().await? {
+            bytes = bytes.saturating_add(canonical_cbor(&page)?.len());
+            if pieces.len().saturating_add(page.pieces.len()) > piece_limit || bytes > byte_limit {
+                return Ok(None);
+            }
+            pieces.extend(page.pieces.into_values());
+        }
+        after = page.next;
+        if after.is_none() {
+            return Ok(Some(pieces));
+        }
+    }
+}
+
 #[derive(Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum StreamRecord<'a> {

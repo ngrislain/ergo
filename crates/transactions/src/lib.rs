@@ -1218,6 +1218,14 @@ impl Transaction {
         self.observe(path).await
     }
 
+    /// Watch a subtree and fingerprint its current contents, including staged edits.
+    /// An absent subtree is a version too: a later insertion invalidates the watch.
+    pub async fn subtree_version(&mut self, path: &OctreePath) -> Result<ContentId> {
+        self.observe(path).await?;
+        let version = self.tree.region(self.working_root.as_ref(), path).await?;
+        Ok(ContentId::of(&canonical_cbor(&version)?))
+    }
+
     pub async fn get<T: DeserializeOwned>(&mut self, path: &OctreePath) -> Result<Option<T>> {
         self.get_limited(path, usize::MAX).await
     }

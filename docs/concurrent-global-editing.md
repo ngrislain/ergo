@@ -83,11 +83,12 @@ The server does not load a whole world to discover an edit's dependencies:
    physics model. Load the explicitly edited piece records and relevant assembly
    rule records.
 2. Discover the **old** closure by following explicit constraints, authoring-group
-   relationships, and spatially touching body boxes. Spatial queries traverse only
-   covered octree prefixes and paged cell records. Batch frontier queries and
-   reuse observed pages in transaction-local disk scratch. Load candidate
-   identities and verify meshes within the operation budget; retain the mesh
-   bounds used by geometry checks.
+   relationships, and spatially touching body boxes. Authoring reuses verified
+   [neighbor rows](persistence-indexing.md#verified-neighbor-graph) under the
+   same cell octree. Missing rows use a local octree built from complete packed
+   cell records. Fine queries traverse covered spatial prefixes and reuse
+   observed pages in transaction-local disk scratch. Verify meshes within the
+   operation budget and retain the bounds used by geometry checks.
 3. Stage piece changes and atomically maintain their authoritative records and
    all original/destination cell references. Update assembly-local mappings for
    deletion and validate changed rule references.
@@ -97,7 +98,8 @@ The server does not load a whole world to discover an edit's dependencies:
 5. Remap the complete affected set to temporary integer IDs, infer automatic
    connectors, apply the frozen server-owned measurement book, and run the static
    overlap/support/wrench certificate. The server runs no dynamics.
-6. Attach an immutable audit/certificate and publish by conditional root update.
+6. Attach an immutable audit/certificate and publish the geometry and verified
+   neighbor rows by conditional root update.
    Disjoint dependencies can rebase automatically; changed dependencies produce
    HTTP 409 and require recomputation against a fresh accepted base.
 
