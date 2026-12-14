@@ -327,7 +327,9 @@ overwritten or deleted by an edit.
   describes the ordinary verified byte LRU. Capacity zero disables file retention;
   bounded weak metadata entries can still coalesce active readers.
   Concurrent immutable reads of the same namespace/object share one verified
-  download; failures remain retryable. Acknowledged ordinary-object uploads populate the LRU,
+  download. If the response body fails after headers, the repository starts
+  one fresh immutable GET, rechecks the byte limit and verifies the hash before
+  caching. Acknowledged ordinary-object uploads populate the LRU,
   but an LRU hit never skips a subsequent upload, preserving orphan/GC safety.
   Explicit uncached verification still bypasses the cache and read-coalescing gates.
   `Snapshot::scan_page_prefetched` optionally looks ahead four immutable-node levels

@@ -358,14 +358,27 @@ impl Repository {
 
     async fn download(&self, id: &ContentId, limit: usize) -> Result<Bytes> {
         let location = self.path(&format!("objects/{id}.cbor"));
-        let result = self.backend.get(&location).await?;
-        if result.meta.size > limit as u64 {
-            return Err(Error::ObjectTooLarge {
-                size: result.meta.size,
-                limit,
-            });
-        }
-        let bytes = result.bytes().await?;
+        let mut retried_body = false;
+        let bytes = loop {
+            let result = self.backend.get(&location).await?;
+            if result.meta.size > limit as u64 {
+                return Err(Error::ObjectTooLarge {
+                    size: result.meta.size,
+                    limit,
+                });
+            }
+            match result.bytes().await {
+                Ok(bytes) => break bytes,
+                Err(object_store::Error::Generic { .. }) if !retried_body => {
+                    // Headers may succeed before the body stream fails. Start
+                    // one fresh GET for the same immutable CID and discard
+                    // all partial bytes. This path never retries a head write.
+                    retried_body = true;
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                }
+                Err(error) => return Err(error.into()),
+            }
+        };
         if ContentId::of(&bytes) != *id {
             return Err(Error::Corrupt(format!("hash mismatch for {id}")));
         }
