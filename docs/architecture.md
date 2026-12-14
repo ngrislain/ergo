@@ -6,6 +6,25 @@ it does not open alternate worlds.
 
 ![Execution and persistence architecture](figures/architecture.svg)
 
+## Storage, verification, and computation
+
+- **S3** is the authoritative durable store and handles bulk reads and writes of
+  world data. Use packed objects for bulk loading and unloading rather than
+  transferring one object per brick.
+- **The server** streams large inputs from S3 in bounded pages where practical.
+  It owns authoritative indexes, validation, structural checks, and publication.
+  Delegate the expensive part of those operations when the result can be checked
+  independently.
+- **Clients** do the heavy computation, including stability solving, geometry
+  analysis, and building or updating derived indexes. Treat every client result
+  as untrusted. Before accepting an edit, the server verifies the result and its
+  completeness against the pinned world revision and, for structural claims,
+  the frozen physical model. A result the server cannot verify cannot authorize
+  publication.
+
+This is a design principle. The sections below describe the current
+implementation, including structural solves that still run on the server.
+
 ## Client engine
 
 Three entry points use the same Rust/WASM WebGL2 implementation:
@@ -42,7 +61,10 @@ job API, private cache files, part I/O and authenticated remote requests. A sing
 continuously driven Tokio runtime serves browser jobs while stdio waits.
 
 Native remote handlers open shared constructions, read allowance/last-position
-context and publish validated edits. They do not render or run rigid-body dynamics.
+context and publish validated edits. For supported sparse edits, the native
+bridge reads a streamed draft, builds the local spatial index and computes the
+stability proof before sending the write. It does not render or run rigid-body
+dynamics.
 Browser jobs return actual WebGL PNGs, not generated concept illustrations.
 Publication credentials remain in the native process, outside local WASM.
 
@@ -102,6 +124,13 @@ Constraint, component and independent planner/verifier indexes spill as well;
 only bounded local kernels and capped numeric correction metadata materialize;
 no partial island result is published. Shared validation infers joints once, after
 frozen-model normalization, through this same gate rather than a preliminary copy.
+
+For [client-certified sparse edits](paged-authoring.md#client-certified-sparse-edits),
+the server still derives the complete domain, verifies canonical geometry and
+verifies every load case. The server checks the client's contact and joint
+reactions with the independent witness verifier; the native client constructs
+or solves for them. Imports, direct commit requests and ordinary workspace
+PATCHes continue to use the server solver.
 
 Audit and model/policy links publish with the accepted head. An uncertain write is
 fenced and not blindly retried. See [validation](validation-gates.md),

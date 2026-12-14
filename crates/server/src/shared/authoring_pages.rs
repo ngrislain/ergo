@@ -149,7 +149,7 @@ impl SharedWorlds {
         } else {
             0
         };
-        let result = serde_json::json!({"format":"ergo-workspace-2","world_id":id,"assembly_id":assembly,"base_revision":head.revision,"name":header.name,"geo":head.metadata.geo,"piece_count":header.piece_count,"next_local_id":u64::from(highest)+1,"next_group_id":u64::from(highest_group)+1,"page_piece_limit":PAGE_PIECES,"page_byte_limit":PAGE_BYTES,"resident_piece_limit":ergo_world::authoring::RESIDENT_PIECES,"external_dependencies":true,"partial":true});
+        let result = serde_json::json!({"format":"ergo-workspace-2","client_certification":ergo_world::certification::FORMAT,"world_id":id,"assembly_id":assembly,"base_revision":head.revision,"name":header.name,"geo":head.metadata.geo,"piece_count":header.piece_count,"next_local_id":u64::from(highest)+1,"next_group_id":u64::from(highest_group)+1,"page_piece_limit":PAGE_PIECES,"page_byte_limit":PAGE_BYTES,"resident_piece_limit":ergo_world::authoring::RESIDENT_PIECES,"external_dependencies":true,"partial":true});
         snapshot.close().await?;
         Ok(result)
     }

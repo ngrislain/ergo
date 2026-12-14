@@ -1,5 +1,5 @@
 //! Production workspaces are caches of an S3-backed assembly, not private forks.
-use crate::publish::{Publisher, RemoteFailure};
+use crate::publish::{Publisher, RemoteFailure, encode_request};
 use anyhow::{Context, Result, bail, ensure};
 use ergo_world::WorldExport;
 use reqwest::Method;
@@ -20,6 +20,8 @@ pub struct Binding {
     #[serde(default)]
     pub external_dependencies: bool,
     #[serde(default)]
+    pub client_certification: bool,
+    #[serde(default)]
     pub receipt: Option<Value>,
     #[serde(default)]
     pub versions: BTreeMap<u32, String>,
@@ -33,6 +35,18 @@ pub struct Binding {
     pub next_group_id: u64,
     #[serde(default)]
     pub blocked_transform_groups: std::collections::BTreeSet<u32>,
+}
+
+pub(crate) struct PreparedEdit {
+    endpoint: String,
+    body: Vec<u8>,
+}
+
+#[derive(Serialize)]
+struct CertifiedEdit<'a> {
+    edit: Value,
+    draft: String,
+    proof: &'a ergo_world::certification::StabilityProof,
 }
 fn first_id() -> u64 {
     1
@@ -82,6 +96,7 @@ impl Publisher {
                 .into(),
             pending: false,
             external_dependencies: false,
+            client_certification: false,
             receipt: None,
             versions: BTreeMap::new(),
             next: None,
@@ -140,6 +155,8 @@ impl Publisher {
         binding.assembly_id = Some(assembly.into());
         binding.external_dependencies =
             workspace["external_dependencies"].as_bool().unwrap_or(true);
+        binding.client_certification =
+            workspace["client_certification"] == ergo_world::certification::FORMAT;
         binding.pending = false;
         binding.receipt = None;
         binding.versions.clear();
@@ -368,38 +385,52 @@ impl Publisher {
             json!({"assembly_id":assembly,"base_revision":binding.base_revision,"root_group_id":group,"loaded_pieces":ids.len(),"loaded_groups":value["groups"].as_array().map(Vec::len),"group_complete":true,"physical_domain_complete":false,"blocked_transform_groups":binding.blocked_transform_groups,"partial":true}),
         ))
     }
-    pub async fn commit_shared(
+    pub(crate) async fn prepare_edit(
         &self,
-        binding: &mut Binding,
+        binding: &Binding,
         before: &WorldExport,
-        scene: WorldExport,
-        local_revision: u32,
-    ) -> Result<Value> {
+        scene: &WorldExport,
+    ) -> Result<Option<PreparedEdit>> {
         ensure!(
             !binding.pending,
             "Previous shared commit outcome is unresolved; reload/reconcile it before editing"
         );
-        let delta = if binding.assembly_id.is_some() {
-            Some(ergo_world::authoring::Delta::between(
-                before,
-                &scene,
-                &binding.versions,
-            )?)
-        } else {
-            None
+        let Some(assembly) = &binding.assembly_id else {
+            return Ok(None);
         };
+        let delta = ergo_world::authoring::Delta::between(before, scene, &binding.versions)?;
+        let mut endpoint = format!(
+            "/api/shared-worlds/{}/assemblies/{assembly}/workspace",
+            binding.world_id
+        );
+        let edit = json!({"base":binding.base_revision,"delta":delta});
+        let body = if binding.client_certification {
+            endpoint.push_str("/certification");
+            let (draft, proof) = self
+                .certify_edit(&endpoint, edit.clone(), &binding.base_revision)
+                .await?;
+            encode_request(&CertifiedEdit {
+                edit,
+                draft,
+                proof: &proof,
+            })?
+        } else {
+            encode_request(&edit)?
+        };
+        Ok(Some(PreparedEdit { endpoint, body }))
+    }
+
+    pub(crate) async fn commit_shared(
+        &self,
+        binding: &mut Binding,
+        prepared: Option<PreparedEdit>,
+        scene: WorldExport,
+        local_revision: u32,
+    ) -> Result<Value> {
         binding.pending = true;
         if let Some(assembly) = binding.assembly_id.clone() {
-            let response = self
-                .request(
-                    Method::PATCH,
-                    &format!(
-                        "/api/shared-worlds/{}/assemblies/{assembly}/workspace",
-                        binding.world_id
-                    ),
-                    Some(json!({"base":binding.base_revision,"delta":delta})),
-                )
-                .await;
+            let prepared = prepared.context("Missing prepared shared edit")?;
+            let response = self.submit_edit(&prepared.endpoint, prepared.body).await;
             let imported = match response {
                 Ok(value) => value,
                 Err(error) => {
@@ -435,6 +466,8 @@ impl Publisher {
                 .context("Missing group ID floor")?;
             binding.total_pieces = read["piece_count"].as_u64().map(|n| n as usize);
             binding.external_dependencies = read["external_dependencies"].as_bool().unwrap_or(true);
+            binding.client_certification =
+                read["client_certification"] == ergo_world::certification::FORMAT;
             let value = json!({"published":true,"publication_state":"confirmed","world_id":binding.world_id,
                 "assembly_id":assembly,"accepted_revision":accepted,"audit":imported["accepted"]["audit"],
                 "pieces":imported["pieces"],
@@ -469,6 +502,8 @@ impl Publisher {
             self.refresh_versions(binding, &scene, &value["pieces"])
                 .await?;
             binding.total_pieces = Some(scene.bricks.len());
+            binding.client_certification =
+                value["client_certification"] == ergo_world::certification::FORMAT;
             binding.next_group_id = scene
                 .groups
                 .iter()

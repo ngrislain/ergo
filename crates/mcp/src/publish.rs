@@ -12,6 +12,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[path = "certified_edit.rs"]
+mod certified_edit;
 #[path = "login.rs"]
 mod login;
 
@@ -192,6 +194,39 @@ impl Publisher {
         body: Option<Value>,
         etag: Option<&str>,
     ) -> Result<ConditionalRead> {
+        let (response, route, started) = self.send_request(&method, path, body, etag).await?;
+        Self::read_response(response, &method, route, started).await
+    }
+
+    async fn send_request<'a>(
+        &self,
+        method: &Method,
+        path: &'a str,
+        body: Option<Value>,
+        etag: Option<&str>,
+    ) -> Result<(reqwest::Response, &'a str, Instant)> {
+        let body = body.as_ref().map(encode_request).transpose()?;
+        self.send_encoded(method, path, body, etag).await
+    }
+
+    pub(crate) async fn submit_edit(&self, path: &str, body: Vec<u8>) -> Result<Value> {
+        let method = Method::PATCH;
+        let (response, route, started) = self.send_encoded(&method, path, Some(body), None).await?;
+        let result = Self::read_response(response, &method, route, started).await?;
+        ensure!(
+            result.status != 304,
+            "Unexpected not-modified response to edit"
+        );
+        Ok(result.body)
+    }
+
+    async fn send_encoded<'a>(
+        &self,
+        method: &Method,
+        path: &'a str,
+        body: Option<Vec<u8>>,
+        etag: Option<&str>,
+    ) -> Result<(reqwest::Response, &'a str, Instant)> {
         let mut request = self
             .client
             .request(method.clone(), self.url(path)?)
@@ -203,7 +238,7 @@ impl Publisher {
             request = request.timeout(Duration::from_secs(30));
         }
         let endpoint = path.split('?').next().unwrap_or(path);
-        let deadline = if uses_construction_timeout(&method, endpoint) {
+        let deadline = if uses_construction_timeout(method, endpoint) {
             request = request.timeout(self.construction_timeout);
             "construction"
         } else if method == Method::HEAD {
@@ -214,12 +249,7 @@ impl Publisher {
         if let Some(token) = &self.token {
             request = request.bearer_auth(token);
         }
-        if let Some(body) = body {
-            let bytes = serde_json::to_vec(&body)?;
-            ensure!(
-                bytes.len() <= 128 * 1024 * 1024,
-                "Publication request exceeds 128 MiB"
-            );
+        if let Some(bytes) = body {
             request = request
                 .header("Content-Type", "application/json")
                 .body(bytes);
@@ -230,8 +260,8 @@ impl Publisher {
             (
                 Some(
                     label @ ("config" | "allowance" | "user-position" | "me" | "locate"
-                    | "workspace" | "pages" | "groups" | "view" | "download" | "export"
-                    | "assemblies" | "shared-worlds"),
+                    | "workspace" | "certification" | "pages" | "groups" | "view"
+                    | "download" | "export" | "assemblies" | "shared-worlds"),
                 ),
                 _,
             ) => label,
@@ -246,7 +276,7 @@ impl Publisher {
             "http.request method={method} route={route} deadline={deadline} conditional={}",
             etag.is_some()
         ));
-        let mut response = request.send().await.map_err(|error| {
+        let response = request.send().await.map_err(|error| {
             let kind = if error.is_timeout() {
                 "timed out"
             } else {
@@ -266,6 +296,16 @@ impl Publisher {
             "http.response method={method} route={route} status={status} elapsed_ms={}",
             started.elapsed().as_millis()
         ));
+        Ok((response, route, started))
+    }
+
+    async fn read_response(
+        mut response: reqwest::Response,
+        method: &Method,
+        route: &str,
+        started: Instant,
+    ) -> Result<ConditionalRead> {
+        let status = response.status();
         if status == reqwest::StatusCode::NOT_MODIFIED
             || method == Method::HEAD && status.is_success()
         {
@@ -462,6 +502,7 @@ impl Publisher {
         details["accepted_revision"] = json!(accepted);
         details["assembly_id"] = json!(assembly);
         details["pieces"] = imported["pieces"].clone();
+        details["client_certification"] = imported["client_certification"].clone();
         details["audit"] = imported["accepted"]["audit"].clone();
         details["publication_state"] = json!("accepted_unconfirmed");
         details["phase"] = json!("read_back");
@@ -498,12 +539,23 @@ impl Publisher {
     }
 }
 
+pub(crate) fn encode_request(value: &impl serde::Serialize) -> Result<Vec<u8>> {
+    let bytes = serde_json::to_vec(value)?;
+    ensure!(
+        bytes.len() <= MAX_RESPONSE_BYTES,
+        "Publication request exceeds 128 MiB"
+    );
+    Ok(bytes)
+}
+
 fn uses_construction_timeout(method: &Method, endpoint: &str) -> bool {
     (method == Method::GET
         && ["/view", "/download", "/export"]
             .iter()
             .any(|suffix| endpoint.ends_with(suffix)))
         || (method == Method::PATCH && endpoint.ends_with("/workspace"))
+        || ((method == Method::POST || method == Method::PATCH)
+            && endpoint.ends_with("/workspace/certification"))
 }
 
 fn http_timeout(value: Option<&str>) -> Result<Duration> {
@@ -700,7 +752,23 @@ mod tests {
             let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();let address=listener.local_addr().unwrap();
             let app=Router::new().fallback(endpoint).with_state(state.clone());let server=tokio::spawn(async move{axum::serve(listener,app).await.unwrap();});
             let publisher=Publisher::new(&format!("http://{address}"),Some("test-token".into())).unwrap();
-            let mut binding=crate::shared::Binding{format:"ergo-workspace-binding-2".into(),origin:format!("http://{address}/"),world_id:WORLD.into(),assembly_id:None,base_revision:"0".repeat(64),pending:false,external_dependencies:true,receipt:None,versions:Default::default(),next:None,total_pieces:None,next_local_id:1,next_group_id:1,blocked_transform_groups:Default::default()};
+            let mut binding = crate::shared::Binding {
+                format: "ergo-workspace-binding-2".into(),
+                origin: format!("http://{address}/"),
+                world_id: WORLD.into(),
+                assembly_id: None,
+                base_revision: "0".repeat(64),
+                pending: false,
+                external_dependencies: true,
+                client_certification: false,
+                receipt: None,
+                versions: Default::default(),
+                next: None,
+                total_pieces: None,
+                next_local_id: 1,
+                next_group_id: 1,
+                blocked_transform_groups: Default::default(),
+            };
             let directory=tempfile::tempdir().unwrap();let path=directory.path().join("model.json");let assembly="2".repeat(64);
             let first=publisher.load_shared_file(&mut binding,&assembly,Some(&path)).await.unwrap();crate::persist(&path,&first).unwrap();
             let cached=publisher.load_shared_file(&mut binding,&assembly,Some(&path)).await.unwrap();

@@ -129,6 +129,34 @@ accepted assembly to a separate `.export.ergo.json` path returned in its result.
 It does not overwrite the resident cache or publish. Recipes must use that path,
 not treat the page cache as the whole model.
 
+### Client-certified sparse edits
+
+A manifest advertising `client_certification:"ergo-edit-certification-1"`
+supports two operations on `.../workspace/certification`:
+
+1. `POST {base,delta}` stages and discovers the complete old/new affected domain
+   without publishing. It streams `application/x-ndjson`: a header with the
+   draft ID, pinned revision, frozen measurements, tolerances and record counts,
+   followed in order by normalized brick, explicit joint, and anchor records and
+   a `complete` terminator. The server releases the read transaction before
+   streaming the staged records. An incomplete response cannot be certified.
+2. `PATCH {edit:{base,delta},draft,proof}` checks that the draft identifies this
+   exact edit, revision and authenticated editor. The server stages the edit
+   again from the accepted base, independently derives the complete domain and
+   verifies geometry, constraints, permissions, and every required load case.
+   It verifies reactions without running a numerical solver, then publishes
+   through the ordinary conditional commit. A stale or invalid proof cannot
+   publish; no automatic retry or solver fallback occurs on this path.
+
+The native MCP bridge uses this protocol when advertised. It reads the draft
+in bounded chunks, constructs the physical index and proof locally, and
+records a pending write only immediately before the certified PATCH. Proofs
+cover gravity and the required extreme lateral cases for every component,
+using sparse contact/ground reactions for compression and canonical reaction
+vectors for general equilibrium. The draft is limited to 100,000 bodies;
+submitted proofs have a four-million-reaction limit and the ordinary HTTP byte
+limits. A local solve that cannot certify the draft stops before submission.
+
 ## Forward migration
 
 Existing canonical construction files, common constructs, accepted identities,

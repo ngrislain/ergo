@@ -1,8 +1,11 @@
 //! Nominal geometry checks and fixed-pose stability under gravity and, for
 //! publication, a reproducible set of small lateral loads. No time integration.
+use crate::certification::{LoadEvidence, MAX_REACTIONS, StabilityProof};
 #[cfg(test)]
 use crate::equilibrium::Bodies;
-use crate::equilibrium::{Inconclusive, ProblemInput, StaticLoad};
+use crate::equilibrium::{
+    BearingReaction, Inconclusive, MemoryWorkspace, ProblemInput, StaticLoad,
+};
 use crate::{Brick, WorldExport, constraints};
 use anyhow::{Context, Result, ensure};
 use glam::{DVec2, DVec3};
@@ -210,6 +213,92 @@ enum LoadProfile {
     Publication,
 }
 
+enum StabilityTask<'a> {
+    Solve,
+    Prove {
+        proof: &'a mut StabilityProof,
+        remaining: usize,
+    },
+    Verify(std::slice::Iter<'a, LoadEvidence>),
+}
+
+impl<'a> StabilityTask<'a> {
+    fn next_evidence(&mut self) -> Result<Option<&'a LoadEvidence>> {
+        if let Self::Verify(cases) = self {
+            return Ok(Some(cases.next().context("Missing stability load case")?));
+        }
+        Ok(None)
+    }
+
+    fn compression(
+        &mut self,
+        problem: &dyn ProblemInput,
+        workspace: &mut dyn crate::equilibrium::SolverWorkspace,
+        bearings: &[BearingReaction],
+        evidence: Option<&LoadEvidence>,
+    ) -> Result<bool> {
+        use crate::equilibrium;
+        match self {
+            Self::Solve => Ok(true),
+            Self::Prove { proof, remaining } => {
+                // Some compression points use a slightly different contact
+                // elevation than the canonical solver. If encoding cannot
+                // prove the exact canonical balance, use the local solver.
+                let Ok(reactions) =
+                    equilibrium::compression_witness(problem, bearings, workspace, *remaining)
+                else {
+                    return Ok(false);
+                };
+                *remaining -= reactions.len();
+                proof.cases.push(LoadEvidence::Compression(reactions));
+                Ok(true)
+            }
+            Self::Verify(_) => {
+                let Some(LoadEvidence::Compression(reactions)) = evidence else {
+                    anyhow::bail!("Missing compression witness");
+                };
+                equilibrium::verify_compression_witness(problem, reactions, workspace)?;
+                Ok(true)
+            }
+        }
+    }
+
+    fn equilibrium(
+        &mut self,
+        problem: &dyn ProblemInput,
+        workspace: &mut dyn crate::equilibrium::SolverWorkspace,
+        evidence: Option<&LoadEvidence>,
+    ) -> Result<crate::equilibrium::Certificate> {
+        use crate::equilibrium;
+        match self {
+            Self::Solve => equilibrium::certify_input_with_workspace(problem, workspace),
+            Self::Prove { proof, remaining } => {
+                let (certificate, reactions) =
+                    equilibrium::solve_witness(problem, workspace, *remaining)?;
+                *remaining -= reactions.len();
+                proof.cases.push(LoadEvidence::Equilibrium(reactions));
+                Ok(certificate)
+            }
+            Self::Verify(_) => match evidence {
+                Some(LoadEvidence::Equilibrium(reactions)) => {
+                    equilibrium::verify_witness(problem, reactions, workspace)
+                }
+                _ => anyhow::bail!("Proposed compression load case could not be verified"),
+            },
+        }
+    }
+
+    fn finish(&mut self) -> Result<()> {
+        if let Self::Verify(cases) = self {
+            ensure!(
+                cases.next().is_none(),
+                "Unexpected extra stability load case"
+            );
+        }
+        Ok(())
+    }
+}
+
 fn validate_scene(
     scene: &mut WorldExport,
     tolerances: StaticTolerances,
@@ -277,6 +366,7 @@ fn validate_input(
         measurements,
         workspace,
         profile,
+        StabilityTask::Solve,
     )?;
     *joints = (0..constraints.len())
         .map(|i| constraints.joint(i))
@@ -298,7 +388,77 @@ pub fn validate_constraints_with_workspace(
         measurements,
         workspace,
         LoadProfile::Publication,
+        StabilityTask::Solve,
     )
+}
+
+/// Build a publication proof from the complete, normalized edit draft.
+/// Intended for the native client, which can index the input and solve locally.
+pub fn prove_publication(
+    bricks: &[Brick],
+    joints: Vec<crate::JointSpec>,
+    anchors: &[u32],
+    tolerances: StaticTolerances,
+    measurements: &crate::physical::ConnectionMeasurements,
+) -> Result<StabilityProof> {
+    use crate::equilibrium::SolverWorkspace;
+    ensure!(
+        bricks.len() <= crate::certification::MAX_DRAFT_BODIES,
+        "Validation draft exceeds the client body limit"
+    );
+    let mut proof = StabilityProof::default();
+    if bricks.is_empty() {
+        ensure!(
+            joints.is_empty() && anchors.is_empty(),
+            "Empty draft contains constraints"
+        );
+        return Ok(proof);
+    }
+    let mut workspace = MemoryWorkspace::default();
+    let mut constraints = ValidationConstraints::new(workspace.new_state()?);
+    for joint in joints {
+        constraints.push_joint(joint)?;
+    }
+    for &anchor in anchors {
+        constraints.push_anchor(anchor)?;
+    }
+    validate_constraints(
+        &input::SliceInput::new(bricks),
+        &mut constraints,
+        tolerances,
+        measurements,
+        &mut workspace,
+        LoadProfile::Publication,
+        StabilityTask::Prove {
+            proof: &mut proof,
+            remaining: MAX_REACTIONS,
+        },
+    )?;
+    Ok(proof)
+}
+
+/// Recheck geometry and each proposed load case on the server's authoritative
+/// domain. A rejected proof never falls back to a server solve.
+pub fn verify_publication(
+    input: &dyn ValidationInput,
+    joints: &mut ValidationConstraints,
+    tolerances: StaticTolerances,
+    measurements: &crate::physical::ConnectionMeasurements,
+    workspace: &mut dyn crate::equilibrium::SolverWorkspace,
+    proof: &StabilityProof,
+) -> Result<ValidationReport> {
+    proof.check_limits(input.len())?;
+    let mut report = validate_constraints(
+        input,
+        joints,
+        tolerances,
+        measurements,
+        workspace,
+        LoadProfile::Publication,
+        StabilityTask::Verify(proof.cases.iter()),
+    )?;
+    report.method = format!("verified client {}", report.method);
+    Ok(report)
 }
 
 fn validate_constraints(
@@ -308,6 +468,7 @@ fn validate_constraints(
     measurements: &crate::physical::ConnectionMeasurements,
     workspace: &mut dyn crate::equilibrium::SolverWorkspace,
     profile: LoadProfile,
+    mut stability_task: StabilityTask<'_>,
 ) -> Result<ValidationReport> {
     measurements.validate()?;
     tolerances.validate()?;
@@ -484,7 +645,9 @@ fn validate_constraints(
         measurements,
         workspace,
         &horizontal_loads,
+        &mut stability_task,
     )?;
+    stability_task.finish()?;
     let report = ValidationReport {
         collision_model:
             "nominal body boxes with finite registered connector clearance; visual studs excluded"
@@ -553,6 +716,7 @@ fn certify_components(
         measurements,
         workspace,
         &[],
+        &mut StabilityTask::Solve,
     )
 }
 fn certify_input_components(
@@ -562,6 +726,7 @@ fn certify_input_components(
     measurements: &crate::physical::ConnectionMeasurements,
     workspace: &mut dyn crate::equilibrium::SolverWorkspace,
     horizontal_loads: &[DVec2],
+    stability_task: &mut StabilityTask<'_>,
 ) -> Result<StabilityCertificate> {
     let count = {
         let (state, _) = workspace.validation_state();
@@ -582,11 +747,17 @@ fn certify_input_components(
         // complete witnesses proves the interior samples without solving them.
         for horizontal in std::iter::once(DVec2::ZERO).chain(horizontal_loads.iter().copied()) {
             let load = StaticLoad::with_horizontal_g(horizontal);
-            let issue = {
+            let evidence = stability_task.next_evidence()?;
+            let mut bearings = Vec::new();
+            let (compression, issue) = if let Some(evidence) = evidence {
+                // Verification has the client's reactions. It neither
+                // constructs a compression solution nor runs a solver.
+                (matches!(evidence, LoadEvidence::Compression(_)), None)
+            } else {
                 let (state, compression) = workspace.validation_state();
                 let island = components::ComponentInput::new(input, state, component)?;
                 if island.anchored {
-                    None
+                    (false, None)
                 } else {
                     // Small islands have a fixed upper bound on frontier records;
                     // avoid repeated disk writes when many tiny islands fit in RAM.
@@ -596,14 +767,21 @@ fn certify_input_components(
                     } else {
                         compression
                     };
-                    let issue =
-                        compression_issue_input(&island, tol, measurements, compression, load)?;
-                    if issue.is_none() {
-                        continue;
-                    }
-                    issue
+                    let recording = matches!(stability_task, StabilityTask::Prove { .. });
+                    let issue = compression_with_evidence(
+                        &island,
+                        tol,
+                        measurements,
+                        compression,
+                        load,
+                        recording.then_some(&mut bearings),
+                    )?;
+                    (issue.is_none(), issue)
                 }
             };
+            if compression && matches!(stability_task, StabilityTask::Solve) {
+                continue;
+            }
             if problem.is_none() {
                 let store = workspace.new_state()?;
                 let (state, _) = workspace.validation_state();
@@ -621,7 +799,11 @@ fn certify_input_components(
             }
             let problem = problem.as_mut().expect("component problem created");
             problem.load = load;
-            let certificate = crate::equilibrium::certify_input_with_workspace(problem, workspace)
+            if compression && stability_task.compression(problem, workspace, &bearings, evidence)? {
+                continue;
+            }
+            let certificate = stability_task
+                .equilibrium(problem, workspace, evidence)
                 .map_err(|error| {
                     if horizontal == DVec2::ZERO {
                         error
@@ -1023,14 +1205,35 @@ fn compression_issue_input(
     state: &mut dyn ValidationState,
     load: StaticLoad,
 ) -> Result<Option<CompressionIssue>> {
+    compression_with_evidence(input, tol, measurements, state, load, None)
+}
+
+fn compression_with_evidence(
+    input: &dyn ValidationInput,
+    tol: StaticTolerances,
+    measurements: &crate::physical::ConnectionMeasurements,
+    state: &mut dyn ValidationState,
+    load: StaticLoad,
+    mut evidence: Option<&mut Vec<BearingReaction>>,
+) -> Result<Option<CompressionIssue>> {
     // Both paths construct nonnegative reactions and check the same force/moment
     // tolerances. Prefer a direct centred reaction on a real bearing patch;
     // corner-only triangulation can needlessly tip the next supporting piece.
-    let preferred = compression_issue_with_strategy(input, tol, measurements, state, load, true)?;
+    let preferred = compression_issue_with_strategy(
+        input,
+        tol,
+        measurements,
+        state,
+        load,
+        true,
+        evidence.as_deref_mut(),
+    )?;
     if preferred.is_none() {
         return Ok(None);
     }
-    if compression_issue_with_strategy(input, tol, measurements, state, load, false)?.is_none() {
+    if compression_issue_with_strategy(input, tol, measurements, state, load, false, evidence)?
+        .is_none()
+    {
         Ok(None)
     } else {
         Ok(preferred)
@@ -1147,12 +1350,16 @@ fn compression_issue_with_strategy(
     state: &mut dyn ValidationState,
     load: StaticLoad,
     centered: bool,
+    mut evidence: Option<&mut Vec<BearingReaction>>,
 ) -> Result<Option<CompressionIssue>> {
     use crate::physical::{SCALE, to_meters};
     ensure!(
         !input.is_empty(),
         "Compression analysis needs at least one brick"
     );
+    if let Some(evidence) = &mut evidence {
+        evidence.clear();
+    }
     state.clear()?;
     for i in 0..input.len() {
         let brick = input.body(i)?;
@@ -1364,6 +1571,16 @@ fn compression_issue_with_strategy(
                 )));
             };
             for (point, weight, lower) in reactions {
+                if let Some(evidence) = &mut evidence
+                    && weight > 0.
+                {
+                    evidence.push(BearingReaction {
+                        upper: i,
+                        lower,
+                        projected: point,
+                        mass: mass * weight,
+                    });
+                }
                 if let Some(j) = lower {
                     loads.add(j, mass * weight, point * (mass * weight))?;
                 }
@@ -1430,6 +1647,55 @@ fn convex_hull(mut points: Vec<DVec2>) -> Vec<DVec2> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn client_compression_proof_uses_real_contacts_and_covers_every_load() {
+        let mut demo = crate::demo::Demo::new();
+        demo.add("3003", 4, 0., 0., 0.);
+        demo.add("3003", 4, 0., 1., 0.);
+        let measurements = crate::physical::ConnectionMeasurements::default();
+        let tolerances = StaticTolerances::default();
+        let mut scene = scene(demo);
+        measurements.normalize_scene(&mut scene).unwrap();
+        let bricks = &scene.bricks;
+        let input = input::SliceInput::new(bricks);
+        let mut proof = prove_publication(bricks, vec![], &[], tolerances, &measurements).unwrap();
+        assert!(
+            proof
+                .cases
+                .iter()
+                .all(|case| matches!(case, LoadEvidence::Compression(_)))
+        );
+        let verify = |proof: &StabilityProof| {
+            verify_publication(
+                &input,
+                &mut ValidationConstraints::new(Box::<MemoryValidationState>::default()),
+                tolerances,
+                &measurements,
+                &mut MemoryWorkspace::default(),
+                proof,
+            )
+        };
+        assert_eq!(verify(&proof).unwrap().equilibrium_solver.local_solves, 0);
+        let missing = proof.cases.pop().unwrap();
+        assert!(
+            verify(&proof)
+                .unwrap_err()
+                .to_string()
+                .contains("Missing stability load case")
+        );
+        proof.cases.push(missing);
+        let LoadEvidence::Compression(reactions) = &mut proof.cases[0] else {
+            unreachable!()
+        };
+        reactions.clear();
+        assert!(
+            verify(&proof)
+                .unwrap_err()
+                .to_string()
+                .contains("not in equilibrium")
+        );
+    }
     use crate::{GeoReference, SCHEMA_VERSION, demo::Demo};
     fn scene(d: Demo) -> WorldExport {
         WorldExport {
@@ -1566,6 +1832,7 @@ mod tests {
                 &mut MemoryValidationState::default(),
                 StaticLoad::GRAVITY,
                 false,
+                None,
             )
             .unwrap()
             .is_some()

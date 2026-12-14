@@ -619,6 +619,7 @@ impl SharedWorlds {
             accepted,
             assembly,
             pieces,
+            client_certification: ergo_world::certification::FORMAT.into(),
         })
     }
     pub async fn prepare(
@@ -923,6 +924,10 @@ pub fn routes() -> Router<AppState> {
         .route(
             "/api/shared-worlds/{id}/assemblies/{assembly}/workspace",
             get(authoring_pages::manifest).patch(edits::edit),
+        )
+        .route(
+            "/api/shared-worlds/{id}/assemblies/{assembly}/workspace/certification",
+            post(edits::certification_draft).patch(edits::certified_edit),
         )
         .route(
             "/api/shared-worlds/{id}/assemblies/{assembly}/workspace/pages",

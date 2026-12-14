@@ -25,6 +25,8 @@ use glam::{DVec2, DVec3};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
+#[path = "equilibrium_bearing.rs"]
+mod equilibrium_bearing;
 #[path = "equilibrium_input.rs"]
 mod input;
 #[path = "equilibrium_partitioned.rs"]
@@ -37,6 +39,9 @@ mod polish;
 mod verification;
 #[path = "equilibrium_workspace.rs"]
 mod workspace;
+pub(crate) use equilibrium_bearing::{
+    BearingReaction, compression_witness, verify_compression_witness,
+};
 pub use input::{ProblemInput, ProblemSize, StoredProblem};
 pub use partitioned::{PartitionOptions, certify_partitioned, certify_partitioned_with_workspace};
 use verification::WitnessVerifier;
@@ -780,6 +785,53 @@ pub fn certify_input_with_workspace(
     problem: &dyn ProblemInput,
     workspace: &mut dyn SolverWorkspace,
 ) -> Result<Certificate> {
+    certify_input(problem, workspace, None)
+}
+
+/// Export only an independently verified reaction vector, using the exact
+/// same solver and canonical column order as native admission.
+pub(crate) fn solve_witness(
+    problem: &dyn ProblemInput,
+    workspace: &mut dyn SolverWorkspace,
+    remaining: usize,
+) -> Result<(Certificate, Vec<f64>)> {
+    ensure!(
+        Layout::of_input(problem).columns <= remaining,
+        "Stability proof exceeds its reaction budget"
+    );
+    let mut reactions = Vec::new();
+    let certificate = certify_input(problem, workspace, Some(&mut reactions))?;
+    Ok((certificate, reactions))
+}
+
+/// Check a proposed reaction vector against a trusted canonical problem.
+/// This path does not call a numerical solver or accept client capacities.
+pub(crate) fn verify_witness(
+    problem: &dyn ProblemInput,
+    reactions: &[f64],
+    workspace: &mut dyn SolverWorkspace,
+) -> Result<Certificate> {
+    validate_problem_input(problem)?;
+    let layout = Layout::of_input(problem);
+    ensure!(
+        reactions.len() == layout.columns,
+        "Incorrect equilibrium witness length"
+    );
+    let verifier = WitnessVerifier::new(problem, workspace.verifier_state_mut())?;
+    verifier.verify(
+        problem,
+        reactions,
+        &layout,
+        None,
+        workspace.verifier_state(),
+    )
+}
+
+fn certify_input(
+    problem: &dyn ProblemInput,
+    workspace: &mut dyn SolverWorkspace,
+    witness: Option<&mut Vec<f64>>,
+) -> Result<Certificate> {
     validate_problem_input(problem)?;
     let size = problem.size();
     if size.bodies > PartitionOptions::default().core_bodies
@@ -791,11 +843,16 @@ pub fn certify_input_with_workspace(
             Layout::of_input(problem).columns,
         ) > partitioned::MAX_LOCAL_KKT_DIMENSION
     {
-        return partitioned::certify_input_partitioned(
+        let certificate = partitioned::certify_input_partitioned(
             problem,
             PartitionOptions::default(),
             workspace,
-        );
+        )?;
+        if let Some(witness) = witness {
+            witness.resize(Layout::of_input(problem).columns, 0.);
+            workspace.read_reactions(0, witness)?;
+        }
+        return Ok(certificate);
     }
     let local = input::materialize(
         problem,
@@ -805,9 +862,9 @@ pub fn certify_input_with_workspace(
         &(0..size.supports).collect::<Vec<_>>(),
         &(0..size.anchors).collect::<Vec<_>>(),
     )?;
-    certify_local(&local.problem())
+    certify_local(&local.problem(), witness)
 }
-fn certify_local(problem: &Problem) -> Result<Certificate> {
+fn certify_local(problem: &Problem, witness: Option<&mut Vec<f64>>) -> Result<Certificate> {
     let (status, x, layout) = solve(problem, false)
         .map_err(|error| Inconclusive(format!("local SOCP failed: {error:#}")))?;
     // The independent check is the certificate, whatever the solver reports:
@@ -830,6 +887,9 @@ fn certify_local(problem: &Problem) -> Result<Certificate> {
                 ),
                 ..Default::default()
             };
+            if let Some(witness) = witness {
+                *witness = x;
+            }
             Ok(certificate)
         }
         Err(error) if error.downcast_ref::<Inconclusive>().is_some() => Err(error),
@@ -1320,6 +1380,40 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn a_partitioned_client_solve_exports_the_verified_global_witness() {
+        let mut demo = crate::demo::Demo::new();
+        let count = PartitionOptions::default().core_bodies + 1;
+        for i in 0..count {
+            demo.add("3003", 4, i as f64 * 3., 0., 0.);
+        }
+        let supports = demo
+            .bricks
+            .iter()
+            .enumerate()
+            .map(|(i, brick)| {
+                let center = brick.bounds.center();
+                (i, DVec3::new(center.x, 0., center.z))
+            })
+            .collect();
+        let problem = Problem {
+            bricks: Bodies::all(&demo.bricks),
+            joints: &[],
+            contacts: Vec::new(),
+            supports,
+            anchored: Vec::new(),
+            masses: vec![0.01; count],
+            force_tolerance: 1e-6,
+            torque_tolerance: 1e-8,
+            load: StaticLoad::GRAVITY,
+        };
+        let (computed, witness) =
+            solve_witness(&problem, &mut MemoryWorkspace::default(), count).unwrap();
+        assert!(computed.solver.partitions > 1);
+        let checked = verify_witness(&problem, &witness, &mut MemoryWorkspace::default()).unwrap();
+        assert_eq!(checked.solver.local_solves, 0);
     }
 
     #[test]

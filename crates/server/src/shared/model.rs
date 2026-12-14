@@ -348,6 +348,8 @@ pub struct Imported {
     pub accepted: Accepted,
     pub assembly: ContentId,
     pub pieces: BTreeMap<u32, ContentId>,
+    #[serde(default)]
+    pub client_certification: String,
 }
 #[derive(Serialize, Deserialize)]
 pub struct Accepted {

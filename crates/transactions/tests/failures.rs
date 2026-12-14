@@ -2,8 +2,8 @@ use async_trait::async_trait;
 use ergo_transactions::{CommitOptions, Error, Repository};
 use futures::stream::BoxStream;
 use object_store::{
-    GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore, PutMode,
-    PutMultipartOptions, PutOptions, PutPayload, PutResult, memory::InMemory, path::Path,
+    GetOptions, GetResult, GetResultPayload, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
+    PutMode, PutMultipartOptions, PutOptions, PutPayload, PutResult, memory::InMemory, path::Path,
 };
 use std::{
     fmt,
@@ -23,6 +23,7 @@ struct FaultStore {
     head_started: tokio::sync::Notify,
     head_updates: AtomicUsize,
     object_reads: AtomicUsize,
+    interrupted_bodies: AtomicUsize,
     delayed_reads: AtomicBool,
     active_reads: AtomicUsize,
     peak_reads: AtomicUsize,
@@ -137,6 +138,20 @@ impl ObjectStore for FaultStore {
                 self.active_reads.fetch_sub(1, Ordering::SeqCst);
                 return result;
             }
+            if self
+                .interrupted_bodies
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
+                    remaining.checked_sub(1)
+                })
+                .is_ok()
+            {
+                let mut result = self.inner.get_opts(p, o).await?;
+                result.payload = GetResultPayload::Stream(Box::pin(futures::stream::iter([
+                    Ok(bytes::Bytes::from_static(b"partial bytes")),
+                    Err(failure()),
+                ])));
+                return Ok(result);
+            }
         }
         self.inner.get_opts(p, o).await
     }
@@ -162,6 +177,44 @@ impl ObjectStore for FaultStore {
     async fn copy_if_not_exists(&self, a: &Path, b: &Path) -> object_store::Result<()> {
         self.inner.copy_if_not_exists(a, b).await
     }
+}
+
+#[tokio::test]
+async fn immutable_body_failure_retries_once_and_caches_only_verified_bytes() {
+    let store = Arc::new(FaultStore::default());
+    let writer = Repository::new(store.clone(), "body-retry").unwrap();
+    writer.create("main").await.unwrap();
+    let mut tx = writer.begin("main").await.unwrap();
+    let value = vec![7u8; 64];
+    let id = tx.put(&"1/2".parse().unwrap(), &value).await.unwrap();
+    tx.commit("test", "immutable body fixture", Default::default())
+        .await
+        .unwrap();
+
+    let reader = Repository::new(store.clone(), "body-retry")
+        .unwrap()
+        .with_cache_capacity(1024 * 1024);
+    let snapshot = reader.checkout("main").await.unwrap();
+    let reads = store.object_reads.load(Ordering::SeqCst);
+    store.interrupted_bodies.store(2, Ordering::SeqCst);
+    assert!(matches!(
+        snapshot.blob_limited::<Vec<u8>>(&id, 4096).await,
+        Err(Error::Store(object_store::Error::Generic { .. }))
+    ));
+    assert_eq!(store.object_reads.load(Ordering::SeqCst), reads + 2);
+
+    store.interrupted_bodies.store(1, Ordering::SeqCst);
+    assert_eq!(
+        snapshot.blob_limited::<Vec<u8>>(&id, 4096).await.unwrap(),
+        value
+    );
+    assert_eq!(store.object_reads.load(Ordering::SeqCst), reads + 4);
+    assert_eq!(
+        snapshot.blob_limited::<Vec<u8>>(&id, 4096).await.unwrap(),
+        value
+    );
+    assert_eq!(store.object_reads.load(Ordering::SeqCst), reads + 4);
+    snapshot.close().await.unwrap();
 }
 
 #[tokio::test]
