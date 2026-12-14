@@ -79,15 +79,25 @@ impl SealedBody {
 pub(super) struct NativeValidationInput {
     bodies: SpillMap<u64, SealedBody>,
     global: SpillMap<ContentId, LocalIdentity>,
-    spatial: SpillSpatial,
+    spatial: Option<SpillSpatial>,
     cache: RefCell<VecDeque<(usize, Brick)>>,
 }
 impl NativeValidationInput {
     pub fn new(tx: &Transaction) -> Result<Self> {
+        Self::with_spatial(tx, Some(tx.local_spatial()?))
+    }
+
+    /// A streamed draft only needs ordered poses and identity mappings. Its
+    /// recipient builds the spatial index locally.
+    pub fn for_draft(tx: &Transaction) -> Result<Self> {
+        Self::with_spatial(tx, None)
+    }
+
+    fn with_spatial(tx: &Transaction, spatial: Option<SpillSpatial>) -> Result<Self> {
         Ok(Self {
             bodies: tx.local_map()?,
             global: tx.local_map()?,
-            spatial: tx.local_spatial()?,
+            spatial,
             cache: RefCell::new(VecDeque::new()),
         })
     }
@@ -105,7 +115,10 @@ impl NativeValidationInput {
         measurements.normalize_brick(&mut body)?;
         ergo_world::catalog::validate(std::slice::from_ref(&body))?;
         ergo_world::physical::validate_pose(&body)?;
-        let envelope = validation_envelope(&body);
+        if let Some(spatial) = &mut self.spatial {
+            let envelope = validation_envelope(&body);
+            spatial.insert(id - 1, envelope.min.to_array(), envelope.max.to_array())?;
+        }
         let digest = SealedBody::digest(ordinal, &body)?;
         self.bodies.insert(
             ordinal,
@@ -120,8 +133,6 @@ impl NativeValidationInput {
             digest: LocalIdentity::digest(&global, id),
         };
         self.global.insert(global, identity)?;
-        self.spatial
-            .insert(id - 1, envelope.min.to_array(), envelope.max.to_array())?;
         Ok(())
     }
     pub fn local_id(&self, global: &ContentId) -> Result<Option<u32>> {
@@ -131,10 +142,15 @@ impl NativeValidationInput {
             .transpose()
     }
     pub fn finish(self) -> Result<Self> {
-        if self.bodies.len() != self.global.len() || self.bodies.len() != self.spatial.len() {
+        if self.bodies.len() != self.global.len() {
             return Err(unavailable("physical input/index count mismatch"));
         }
-        self.spatial.check_count()?;
+        if let Some(spatial) = &self.spatial {
+            if self.bodies.len() != spatial.len() {
+                return Err(unavailable("physical input/index count mismatch"));
+            }
+            spatial.check_count()?;
+        }
         // Iterator count checks reject missing mapping rows, even if no joint
         // happens to reference them. Each checksum binds both sides of the map.
         for row in self.global.iter() {
@@ -211,7 +227,10 @@ impl ValidationInput for NativeValidationInput {
     }
     fn query(&self, bounds: Aabb) -> Result<Box<dyn Iterator<Item = Result<usize>> + '_>> {
         Ok(Box::new(Candidates {
-            index: &self.spatial,
+            index: self
+                .spatial
+                .as_ref()
+                .ok_or_else(|| unavailable("draft has no spatial index"))?,
             bounds,
             after: None,
             page: VecDeque::new(),
@@ -219,11 +238,14 @@ impl ValidationInput for NativeValidationInput {
         }))
     }
     fn check_indexed_bounds(&self, index: usize, expected: Aabb) -> Result<()> {
-        self.spatial.check_contains(
-            u32::try_from(index).map_err(unavailable)?,
-            expected.min.to_array(),
-            expected.max.to_array(),
-        )?;
+        self.spatial
+            .as_ref()
+            .ok_or_else(|| unavailable("draft has no spatial index"))?
+            .check_contains(
+                u32::try_from(index).map_err(unavailable)?,
+                expected.min.to_array(),
+                expected.max.to_array(),
+            )?;
         Ok(())
     }
 }

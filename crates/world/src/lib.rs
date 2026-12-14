@@ -3,6 +3,7 @@ pub mod assembly;
 pub mod attachments;
 pub mod authoring;
 pub mod catalog;
+pub mod certification;
 pub mod constraints;
 pub mod constructs;
 pub mod coordinates;

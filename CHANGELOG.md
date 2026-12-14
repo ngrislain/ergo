@@ -2,6 +2,17 @@
 
 ## [Unreleased]
 
+### Added
+
+- Native MCP clients compute stability proofs for sparse edits from streamed
+  drafts. The server independently verifies the reactions before accepting an
+  edit, without running the solver on the certified path.
+
+### Fixed
+
+- Retry an interrupted immutable object response body once, without retrying
+  publication requests or caching partial bytes.
+
 ## [v0.10.0] — 2026-12-12
 
 ### Added

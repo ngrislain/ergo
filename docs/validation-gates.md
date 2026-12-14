@@ -33,6 +33,15 @@ base revision. Local validation applies to its inputs: a remote publication also
 depends on the accepted revision, complete neighbours, frozen model, permissions
 and server resource limits.
 
+The [client-certified sparse edit protocol](paged-authoring.md#client-certified-sparse-edits)
+uses the same geometry gate. The server reconstructs the canonical contacts,
+joints, load cases and capacities, then checks the client's proof with
+[`WitnessVerifier`](../crates/world/src/equilibrium_verify.rs). Sparse compression
+evidence can use only canonical contact and ground columns. The complete proof
+must balance force and moment for every body and respect all contact and joint
+limits. The certified endpoint never substitutes a server solve for invalid or
+missing evidence.
+
 Assembly imports run the same affected-domain validator in
 [`Service::import`](../crates/server/src/shared/mod.rs). Private
 `POST /api/worlds` snapshots call

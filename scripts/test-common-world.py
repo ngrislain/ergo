@@ -88,6 +88,7 @@ with tempfile.TemporaryDirectory(prefix="ergo-common-") as directory:
         second=mcp.call("place_brick",part="3003",color=1,min_corner=[12,8,0])
         receipt=second["structuredContent"]["shared_commit"]
         assert receipt["assembly_id"]==assembly and "2" in receipt["pieces"]
+        assert receipt["audit"]["validation"]["method"].startswith("verified client "), receipt
         assert helpers.http(url+f"/api/shared-worlds/{head['id']}/pieces/{birth}",token=tokens["alice"])[1]["id"]==birth
         revision=receipt["accepted_revision"]
         assert mcp.call("place_brick",part="3003",color=4,min_corner=[8,8,0])["isError"]

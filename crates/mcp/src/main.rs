@@ -161,20 +161,19 @@ async fn update(
                 "Shared working view exceeds its resident piece limit",
             ));
         }
-        if binding.assembly_id.is_some() {
-            ergo_world::authoring::Delta::between(&before, &update.scene, &binding.versions)
-                .map_err(http_error)?;
-        }
+        let publisher = s.publisher.as_ref().unwrap();
+        let prepared = publisher
+            .prepare_edit(&binding, &before, &update.scene)
+            .await
+            .map_err(|error| http_error(format!("{error:#}")))?;
+        ensure_update_revision(&s, &update)?;
         let mut journal = binding.clone();
         journal.pending = true;
         atomic_write(&shared::state_path(&path), &journal).map_err(http_error)?;
-        let result = s
-            .publisher
-            .as_ref()
-            .unwrap()
+        let result = publisher
             .commit_shared(
                 &mut binding,
-                &before,
+                prepared,
                 update.scene.clone(),
                 update.expected_revision + 1,
             )
@@ -857,10 +856,12 @@ fn run() -> Result<()> {
                                         let read=publisher.request(reqwest::Method::GET,&format!("/api/shared-worlds/{}/assemblies/{assembly}/workspace?revision={}",binding.world_id,binding.base_revision),None).await?;
                                         ensure!(read["base_revision"]==binding.base_revision,"Shared receipt read-back failed");
                                         binding.receipt.clone().unwrap_or_else(||json!({"published":true,"publication_state":"confirmed_existing_revision","world_id":binding.world_id,"assembly_id":assembly,"accepted_revision":binding.base_revision,"view_url":format!("{}/app?shared_world={}",binding.origin.trim_end_matches('/'),binding.world_id)}))
-                                    } else {
-                                        let mut journal=binding.clone();journal.pending=true;
-                                        atomic_write(&shared::state_path(&path),&journal)?;
-                                        let result=publisher.commit_shared(&mut binding,&before,scene.clone(),revision).await;
+                                     } else {
+                                         let prepared=publisher.prepare_edit(&binding,&before,&scene).await?;
+                                         ensure!(bridge.hub.lock().unwrap().workspace.revision==revision,"Local cache changed");
+                                         let mut journal=binding.clone();journal.pending=true;
+                                         atomic_write(&shared::state_path(&path),&journal)?;
+                                         let result=publisher.commit_shared(&mut binding,prepared,scene.clone(),revision).await;
                                         let flushed=atomic_write(&shared::state_path(&path),&*binding);
                                         let mut value=result?;
                                         if let Err(error)=flushed {value["cache_warning"]=json!(error.to_string());}

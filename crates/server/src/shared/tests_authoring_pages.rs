@@ -45,6 +45,125 @@ fn query(values: &[(&str, String)]) -> String {
 }
 
 #[tokio::test]
+async fn certified_sparse_edit_streams_the_draft_and_checks_untrusted_reactions() {
+    use axum::{
+        body::{Body, to_bytes},
+        http::Request,
+    };
+    use ergo_world::certification::{DraftRecord, LoadEvidence};
+    use serde_json::json;
+    use tower::ServiceExt;
+
+    let service = service();
+    let mut source = scene(20.);
+    source.bricks.truncate(1);
+    let (head, imported) = seeded(&service, source.clone()).await;
+    let (app, headers) = http(&service);
+    let root = format!(
+        "/api/shared-worlds/{}/assemblies/{}/workspace",
+        head.id, imported.assembly
+    );
+    let endpoint = format!("{root}/certification");
+    let mut after = source.clone();
+    let mut new = source.bricks[0].clone();
+    new.id = 2;
+    new.translated(glam::DVec3::Y);
+    after.bricks.push(new);
+    // A genuine ground anchor forces the general witness path.
+    after.fixed_bricks.push(1);
+    let delta =
+        ergo_world::authoring::Delta::between(&source, &after, &Default::default()).unwrap();
+    let edit = json!({"base":imported.accepted.revision,"delta":delta});
+
+    let mut request = Request::post(&endpoint)
+        .header("content-type", "application/json")
+        .body(Body::from(edit.to_string()))
+        .unwrap();
+    request.headers_mut().extend(headers.clone());
+    let response = app.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers()["content-type"],
+        ergo_world::certification::CONTENT_TYPE
+    );
+    assert_eq!(response.headers()["cache-control"], "no-store");
+    let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+    let mut rows = std::str::from_utf8(&bytes)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<DraftRecord>(line).unwrap());
+    let Some(DraftRecord::Header(header)) = rows.next() else {
+        panic!("Missing draft header")
+    };
+    assert_eq!(header.body_count, 2);
+    assert_eq!(header.base_revision, imported.accepted.revision.as_str());
+    let mut bricks = Vec::new();
+    let mut joints = Vec::new();
+    let mut anchors = Vec::new();
+    let mut complete = false;
+    for row in rows {
+        assert!(!complete);
+        match row {
+            DraftRecord::Brick(brick) => bricks.push(brick),
+            DraftRecord::Joint(joint) => joints.push(joint),
+            DraftRecord::Anchor(anchor) => anchors.push(anchor),
+            DraftRecord::Complete => complete = true,
+            DraftRecord::Header(_) => panic!("Duplicate draft header"),
+        }
+    }
+    assert!(complete);
+    let (_, manifest) = super::json(&app, "GET", &root, &headers, None).await;
+    assert_eq!(manifest["base_revision"], header.base_revision);
+
+    let proof = validation::prove_publication(
+        &bricks,
+        joints,
+        &anchors,
+        header.tolerances,
+        &header.measurements,
+    )
+    .unwrap();
+    assert!(
+        proof
+            .cases
+            .iter()
+            .all(|case| matches!(case, LoadEvidence::Equilibrium(_)))
+    );
+    let valid = json!({"edit":edit,"draft":header.draft,"proof":proof});
+    let mut forged = valid.clone();
+    for load in forged["proof"]["cases"].as_array_mut().unwrap() {
+        for reaction in load["reactions"].as_array_mut().unwrap() {
+            *reaction = json!(0.);
+        }
+    }
+    let (status, rejection) = super::json(&app, "PATCH", &endpoint, &headers, Some(forged)).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{rejection}");
+    assert!(
+        rejection["error"]
+            .as_str()
+            .unwrap()
+            .contains("not in equilibrium")
+    );
+    let mut stale = valid.clone();
+    stale["draft"] = json!(ContentId::of(b"other draft"));
+    let (status, _) = super::json(&app, "PATCH", &endpoint, &headers, Some(stale)).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    let (_, manifest) = super::json(&app, "GET", &root, &headers, None).await;
+    assert_eq!(manifest["base_revision"], header.base_revision);
+
+    let (status, accepted) =
+        super::json(&app, "PATCH", &endpoint, &headers, Some(valid.clone())).await;
+    assert_eq!(status, StatusCode::OK, "{accepted}");
+    assert!(accepted["pieces"]["2"].is_string());
+    assert_eq!(
+        accepted["accepted"]["audit"]["validation"]["equilibrium_solver"]["local_solves"],
+        0
+    );
+    let (status, _) = super::json(&app, "PATCH", &endpoint, &headers, Some(valid)).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+}
+
+#[tokio::test]
 async fn sparse_edit_cannot_publish_a_stack_that_fails_only_the_seeded_loads() {
     let service = service();
     let mut demo = ergo_world::demo::Demo::new();

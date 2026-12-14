@@ -228,6 +228,7 @@ impl SharedWorlds {
         Ok(Imported {
             accepted: result.accepted,
             assembly: assembly.clone(),
+            client_certification: ergo_world::certification::FORMAT.into(),
             pieces: result
                 .assemblies
                 .into_iter()

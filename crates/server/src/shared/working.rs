@@ -2,6 +2,8 @@ use super::{READ_CONCURRENCY, SharedError, SharedResult, address::entity_path, m
 use anyhow::Context;
 use ergo_transactions::spill::SpillMap;
 use ergo_transactions::{ContentId, OctreePath, Transaction, canonical_cbor};
+use ergo_world::certification::StabilityProof;
+use ergo_world::validation::{ValidationConstraints, ValidationInput, ValidationReport};
 use ergo_world::{Aabb, BlockCoord, constraints::INFERRED_JOINT_HALO, geometry::Mesh};
 use serde::{Serialize, de::DeserializeOwned};
 #[path = "working_graph.rs"]
@@ -36,6 +38,11 @@ pub struct Working {
     pub loaded_bytes: usize,
     limits: Limits,
     discovery: Option<DiscoveryProgress>,
+}
+
+pub(super) struct ValidationDraft {
+    pub input: super::validation_input::NativeValidationInput,
+    pub constraints: ValidationConstraints,
 }
 
 struct MeshBounds {
@@ -741,7 +748,57 @@ impl Working {
     pub async fn validate(
         &mut self,
         affected: &BTreeSet<ContentId>,
-    ) -> SharedResult<Option<ergo_world::validation::ValidationReport>> {
+    ) -> SharedResult<Option<ValidationReport>> {
+        self.validate_edit(affected, None).await
+    }
+
+    pub(super) async fn validate_edit(
+        &mut self,
+        affected: &BTreeSet<ContentId>,
+        proof: Option<StabilityProof>,
+    ) -> SharedResult<Option<ValidationReport>> {
+        let ValidationDraft {
+            input,
+            mut constraints,
+        } = self
+            .validation_draft(affected, proof.is_some(), false)
+            .await?;
+        if input.is_empty() {
+            if let Some(proof) = &proof {
+                proof.check_limits(0)?;
+            }
+            return Ok(None);
+        }
+        let mut workspace = super::equilibrium_workspace::NativeSolverWorkspace::new(&self.tx)?;
+        let model = self.model.clone();
+        Ok(Some(tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+            use ergo_world::validation;
+            // All masses, contacts and joint capacities are derived from the
+            // frozen server-owned model. A proof supplies only reaction values.
+            let mut report = match proof {
+                Some(proof) => validation::verify_publication(
+                    &input, &mut constraints, model.tolerances, &model.measurements, &mut workspace, &proof,
+                )?,
+                None => validation::validate_constraints_with_workspace(
+                    &input, &mut constraints, model.tolerances, &model.measurements, &mut workspace,
+                )?,
+            };
+            report.physical_calibration = if report.joint_strength_required == Some(false) {
+                "Frozen model, sourced masses and nominal bounds; gravity and seeded lateral loads certified with zero joint wrench and disclosed bearing traction; no simulation"
+            } else { "Frozen server-owned measurement/model version; gravity and seeded lateral loads certified on the complete affected domain with measured or reviewed-estimate connector capacities and disclosed bearing traction; no simulation" }.into();
+            Ok(report)
+        }).await.map_err(anyhow::Error::from)??))
+    }
+
+    pub(super) async fn validation_draft(
+        &mut self,
+        affected: &BTreeSet<ContentId>,
+        stable_order: bool,
+        stream_only: bool,
+    ) -> SharedResult<ValidationDraft> {
+        if stable_order && affected.len() > ergo_world::certification::MAX_DRAFT_BODIES {
+            return Err(SharedError::working_limit("client certification draft"));
+        }
         // Validation builds its own bounds index. Make the discovery reference
         // rows available for reuse by that index under the same scratch quota.
         self.spatial_refs.clear()?;
@@ -761,12 +818,29 @@ impl Working {
                 model.validate_isometries()?;
             }
         }
-        use ergo_world::{
-            equilibrium::SolverWorkspace,
-            validation::{ValidationConstraints, ValidationInput},
+        use super::validation_input::NativeValidationInput;
+        let mut input = if stream_only {
+            NativeValidationInput::for_draft(&self.tx)?
+        } else {
+            NativeValidationInput::new(&self.tx)?
         };
-        let mut input = super::validation_input::NativeValidationInput::new(&self.tx)?;
-        for id in affected {
+        let ordered: Box<dyn Iterator<Item = &ContentId> + Send> = if stable_order {
+            // The preview and final write stage fresh births independently.
+            // Assembly/local IDs are stable across those two executions.
+            let mut order = BTreeMap::new();
+            for id in affected {
+                if let Some(piece) = self.piece(id).await? {
+                    ensure!(
+                        order.insert((piece.assembly, piece.local_id), id).is_none(),
+                        "Duplicate assembly-local identity in validation domain"
+                    );
+                }
+            }
+            Box::new(order.into_values())
+        } else {
+            Box::new(affected.iter())
+        };
+        for id in ordered {
             if let Some(piece) = self.piece(id).await? {
                 let number =
                     u32::try_from(input.len() + 1).context("Working-set integer index overflow")?;
@@ -775,11 +849,11 @@ impl Working {
             }
         }
         let input = input.finish()?;
-        if input.is_empty() {
-            return Ok(None);
-        }
-        let mut workspace = super::equilibrium_workspace::NativeSolverWorkspace::new(&self.tx)?;
-        let mut constraints = ValidationConstraints::new(workspace.new_state()?);
+        let state = super::validation_workspace::NativeValidationState::new(&self.tx)?;
+        let mut constraints = ValidationConstraints::new(Box::new(state));
+        let mut ordered_joints = stable_order
+            .then(|| self.tx.local_map::<u64, ergo_world::JointSpec>())
+            .transpose()?;
         for row in self.joints.iter() {
             let (_, joint) = row?;
             let a = &joint.a;
@@ -790,25 +864,42 @@ impl Working {
             if a.is_some() || b.is_some() {
                 joint.a = a.context("Incomplete constraint dependency closure")?;
                 joint.b = b.context("Incomplete constraint dependency closure")?;
-                constraints.push_joint(joint)?;
+                if let Some(rows) = &mut ordered_joints {
+                    let pair = (joint.a.min(joint.b), joint.a.max(joint.b));
+                    let key = (u64::from(pair.0) << u32::BITS) | u64::from(pair.1);
+                    ensure!(
+                        !rows.contains_key(&key)?,
+                        "Duplicate attachment joint for pieces {} and {}",
+                        pair.0,
+                        pair.1
+                    );
+                    rows.insert(key, joint)?;
+                } else {
+                    constraints.push_joint(joint)?;
+                }
             }
         }
+        let mut ordered_anchors = BTreeSet::new();
         for row in self.fixed.iter() {
             let (id, _) = row?;
             if let Some(id) = input.local_id(&id)? {
-                constraints.push_anchor(id)?;
+                if stable_order {
+                    ordered_anchors.insert(id);
+                } else {
+                    constraints.push_anchor(id)?;
+                }
             }
         }
-        let model = self.model.clone();
-        Ok(Some(tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
-            // Validation assigns every capacity from the frozen measurement
-            // book and the reviewed connector estimates; uploads claim none.
-            let mut report = ergo_world::validation::validate_constraints_with_workspace(&input, &mut constraints, model.tolerances,&model.measurements,&mut workspace)?;
-            report.physical_calibration = if report.joint_strength_required == Some(false) {
-                "Frozen model, sourced masses and nominal bounds; gravity and seeded lateral loads certified with zero joint wrench and disclosed bearing traction; no simulation"
-            } else { "Frozen server-owned measurement/model version; gravity and seeded lateral loads certified on the complete affected domain with measured or reviewed-estimate connector capacities and disclosed bearing traction; no simulation" }.into();
-            Ok(report)
-        }).await.map_err(anyhow::Error::from)??))
+        if let Some(rows) = ordered_joints {
+            for row in rows.iter() {
+                let (_, joint) = row?;
+                constraints.push_joint(joint)?;
+            }
+        }
+        for anchor in ordered_anchors {
+            constraints.push_anchor(anchor)?;
+        }
+        Ok(ValidationDraft { input, constraints })
     }
     pub async fn flush_rules(&mut self, assemblies: &BTreeSet<ContentId>) -> SharedResult<()> {
         for id in assemblies {

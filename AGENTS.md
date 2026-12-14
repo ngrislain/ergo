@@ -313,6 +313,12 @@ Look out for tasks the user does by hand again and again, and propose to automat
 
 ## Project-specific notes
 
+- Follow the [storage, verification, and computation principle](docs/architecture.md#storage-verification-and-computation).
+  Use S3 for durable storage and bulk transfers. Have the server stream large
+  inputs where practical and own authoritative validation, indexing, structural
+  checks, and publication. Delegate expensive work, including stability solving
+  and derived indexing, to clients whenever the server can independently verify
+  their results. Treat all client results as untrusted.
 - The hosted server and its operator commands are documented in the
   [operations runbook](docs/operations.md) and [developer setup](README.md#developer-setup).
   Use those references for server command syntax. The server initializes storage before handling
