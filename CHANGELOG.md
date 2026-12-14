@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [v0.11.0] — 2026-12-14
+
 ### Added
 
 - Native MCP clients compute stability proofs for sparse edits from streamed
@@ -697,7 +699,8 @@ Billing-provider automation, exact global nearest-neighbor search, and optical
 material simulation remain future work. Live cloud deployment is separate from
 the repository's mocked infrastructure and isolated application checks.
 
-[Unreleased]: https://github.com/ngrislain/ergo/compare/v0.10.0...HEAD
+[Unreleased]: https://github.com/ngrislain/ergo/compare/v0.11.0...HEAD
+[v0.11.0]: https://github.com/ngrislain/ergo/compare/v0.10.0...v0.11.0
 [v0.10.0]: https://github.com/ngrislain/ergo/compare/v0.9.0...v0.10.0
 [v0.9.0]: https://github.com/ngrislain/ergo/compare/v0.8.1...v0.9.0
 [v0.8.1]: https://github.com/ngrislain/ergo/compare/v0.8.0...v0.8.1
