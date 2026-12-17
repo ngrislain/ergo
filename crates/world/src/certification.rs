@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 
 pub const FORMAT: &str = "ergo-edit-certification-1";
 pub const CONTENT_TYPE: &str = "application/x-ndjson";
+pub const SPARSE_EQUILIBRIUM_HEADER: &str = "ergo-sparse-equilibrium";
 pub const MAX_REACTIONS: usize = 4_000_000;
 pub const MAX_DRAFT_BODIES: usize = 100_000;
 pub const MAX_DRAFT_BYTES: usize = 128 * 1024 * 1024;
@@ -36,11 +37,22 @@ pub enum DraftRecord {
 
 /// One result per canonical component and load case, in that order.
 /// Compression uses sparse contact/ground column values and zero joint loads.
+/// Sparse equilibrium omits zeroes from the same columns as dense equilibrium.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "reactions", rename_all = "snake_case")]
 pub enum LoadEvidence {
     Compression(Vec<(u32, f64)>),
     Equilibrium(Vec<f64>),
+    SparseEquilibrium(Vec<(u32, f64)>),
+}
+
+impl LoadEvidence {
+    pub(crate) fn reaction_count(&self) -> usize {
+        match self {
+            Self::Compression(reactions) | Self::SparseEquilibrium(reactions) => reactions.len(),
+            Self::Equilibrium(reactions) => reactions.len(),
+        }
+    }
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -57,11 +69,7 @@ impl StabilityProof {
         );
         let mut count = 0usize;
         for evidence in &self.cases {
-            let len = match evidence {
-                LoadEvidence::Compression(reactions) => reactions.len(),
-                LoadEvidence::Equilibrium(reactions) => reactions.len(),
-            };
-            count = count.saturating_add(len);
+            count = count.saturating_add(evidence.reaction_count());
             ensure!(
                 count <= MAX_REACTIONS,
                 "Stability proof exceeds its reaction budget"

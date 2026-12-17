@@ -669,14 +669,19 @@ pub(super) async fn certification_draft(
         .shared
         .prepare_certification(&id, &actor, &assembly, edit)
         .await?;
-    Ok((
+    let mut response = (
         [
             (header::CONTENT_TYPE, certification::CONTENT_TYPE),
             (header::CACHE_CONTROL, "no-store"),
         ],
         Body::from_stream(draft_stream(header, draft)),
     )
-        .into_response())
+        .into_response();
+    response.headers_mut().insert(
+        certification::SPARSE_EQUILIBRIUM_HEADER,
+        header::HeaderValue::from_static("1"),
+    );
+    Ok(response)
 }
 
 pub(super) async fn certified_edit(

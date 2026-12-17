@@ -46,11 +46,20 @@ fn query(values: &[(&str, String)]) -> String {
 
 #[tokio::test]
 async fn certified_sparse_edit_streams_the_draft_and_checks_untrusted_reactions() {
+    check_certified_edit(false).await;
+}
+
+#[tokio::test]
+async fn certified_sparse_equilibrium_checks_untrusted_reactions() {
+    check_certified_edit(true).await;
+}
+
+async fn check_certified_edit(sparse_equilibrium: bool) {
     use axum::{
         body::{Body, to_bytes},
         http::Request,
     };
-    use ergo_world::certification::{DraftRecord, LoadEvidence};
+    use ergo_world::certification::{DraftRecord, LoadEvidence, SPARSE_EQUILIBRIUM_HEADER};
     use serde_json::json;
     use tower::ServiceExt;
 
@@ -69,7 +78,8 @@ async fn certified_sparse_edit_streams_the_draft_and_checks_untrusted_reactions(
     new.id = 2;
     new.translated(glam::DVec3::Y);
     after.bricks.push(new);
-    // A genuine ground anchor forces the general witness path.
+    // Include an explicit anchor in both the streamed draft and verifier's
+    // canonical problem, even if the client finds a contact-only witness.
     after.fixed_bricks.push(1);
     let delta =
         ergo_world::authoring::Delta::between(&source, &after, &Default::default()).unwrap();
@@ -87,6 +97,7 @@ async fn certified_sparse_edit_streams_the_draft_and_checks_untrusted_reactions(
         ergo_world::certification::CONTENT_TYPE
     );
     assert_eq!(response.headers()["cache-control"], "no-store");
+    assert_eq!(response.headers()[SPARSE_EQUILIBRIUM_HEADER], "1");
     let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
     let mut rows = std::str::from_utf8(&bytes)
         .unwrap()
@@ -115,25 +126,33 @@ async fn certified_sparse_edit_streams_the_draft_and_checks_untrusted_reactions(
     let (_, manifest) = super::json(&app, "GET", &root, &headers, None).await;
     assert_eq!(manifest["base_revision"], header.base_revision);
 
-    let proof = validation::prove_publication(
+    let mut proof = validation::prove_publication_with_encoding(
         &bricks,
         joints,
         &anchors,
         header.tolerances,
         &header.measurements,
+        sparse_equilibrium,
     )
     .unwrap();
-    assert!(
-        proof
-            .cases
-            .iter()
-            .all(|case| matches!(case, LoadEvidence::Equilibrium(_)))
-    );
+    assert!(!proof.cases.is_empty());
+    if sparse_equilibrium {
+        for case in &mut proof.cases {
+            if let LoadEvidence::Compression(reactions) = case {
+                *case = LoadEvidence::SparseEquilibrium(std::mem::take(reactions));
+            }
+            assert!(matches!(case, LoadEvidence::SparseEquilibrium(_)));
+        }
+    }
     let valid = json!({"edit":edit,"draft":header.draft,"proof":proof});
     let mut forged = valid.clone();
     for load in forged["proof"]["cases"].as_array_mut().unwrap() {
-        for reaction in load["reactions"].as_array_mut().unwrap() {
-            *reaction = json!(0.);
+        let dense = load["kind"] == "equilibrium";
+        let reactions = load["reactions"].as_array_mut().unwrap();
+        if dense {
+            reactions.fill(json!(0.));
+        } else {
+            reactions.clear();
         }
     }
     let (status, rejection) = super::json(&app, "PATCH", &endpoint, &headers, Some(forged)).await;

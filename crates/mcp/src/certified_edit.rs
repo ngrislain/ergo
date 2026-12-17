@@ -12,6 +12,7 @@ struct Draft {
     joints: Vec<JointSpec>,
     anchors: Vec<u32>,
     complete: bool,
+    sparse_equilibrium: bool,
 }
 
 impl Draft {
@@ -90,7 +91,13 @@ impl Draft {
                 .is_none_or(|length| length <= certification::MAX_DRAFT_BYTES as u64),
             "Validation draft exceeds 128 MiB"
         );
-        let mut draft = Self::default();
+        let mut draft = Self {
+            sparse_equilibrium: response
+                .headers()
+                .get(certification::SPARSE_EQUILIBRIUM_HEADER)
+                .is_some_and(|value| value == "1"),
+            ..Self::default()
+        };
         let mut line = Vec::new();
         let mut received = 0usize;
         while let Some(chunk) = response
@@ -120,12 +127,13 @@ impl Draft {
 
     fn prove(self) -> Result<(String, StabilityProof)> {
         let header = self.header.context("Validation draft has no header")?;
-        let proof = ergo_world::validation::prove_publication(
+        let proof = ergo_world::validation::prove_publication_with_encoding(
             &self.bricks,
             self.joints,
             &self.anchors,
             header.tolerances,
             &header.measurements,
+            self.sparse_equilibrium,
         )
         .context("Local validation did not certify this edit; it was not submitted")?;
         Ok((header.draft, proof))

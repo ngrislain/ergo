@@ -218,6 +218,7 @@ enum StabilityTask<'a> {
     Prove {
         proof: &'a mut StabilityProof,
         remaining: usize,
+        sparse_equilibrium: bool,
     },
     Verify(std::slice::Iter<'a, LoadEvidence>),
 }
@@ -240,7 +241,9 @@ impl<'a> StabilityTask<'a> {
         use crate::equilibrium;
         match self {
             Self::Solve => Ok(true),
-            Self::Prove { proof, remaining } => {
+            Self::Prove {
+                proof, remaining, ..
+            } => {
                 // Some compression points use a slightly different contact
                 // elevation than the canonical solver. If encoding cannot
                 // prove the exact canonical balance, use the local solver.
@@ -272,20 +275,63 @@ impl<'a> StabilityTask<'a> {
         use crate::equilibrium;
         match self {
             Self::Solve => equilibrium::certify_input_with_workspace(problem, workspace),
-            Self::Prove { proof, remaining } => {
+            Self::Prove {
+                proof,
+                remaining,
+                sparse_equilibrium,
+            } => {
+                let solve_limit = if *sparse_equilibrium {
+                    MAX_REACTIONS
+                } else {
+                    *remaining
+                };
                 let (certificate, reactions) =
-                    equilibrium::solve_witness(problem, workspace, *remaining)?;
-                *remaining -= reactions.len();
-                proof.cases.push(LoadEvidence::Equilibrium(reactions));
+                    equilibrium::solve_witness(problem, workspace, solve_limit)?;
+                let evidence = if *sparse_equilibrium {
+                    let mut sparse = Vec::new();
+                    for (i, reaction) in reactions.into_iter().enumerate() {
+                        if reaction != 0. {
+                            sparse.push((u32::try_from(i)?, reaction));
+                        }
+                    }
+                    LoadEvidence::SparseEquilibrium(sparse)
+                } else {
+                    LoadEvidence::Equilibrium(reactions)
+                };
+                *remaining = remaining
+                    .checked_sub(evidence.reaction_count())
+                    .context("Stability proof exceeds its reaction budget")?;
+                proof.cases.push(evidence);
                 Ok(certificate)
             }
             Self::Verify(_) => match evidence {
                 Some(LoadEvidence::Equilibrium(reactions)) => {
                     equilibrium::verify_witness(problem, reactions, workspace)
                 }
+                Some(LoadEvidence::SparseEquilibrium(reactions)) => {
+                    equilibrium::verify_sparse_equilibrium_witness(problem, reactions, workspace)
+                }
                 _ => anyhow::bail!("Proposed compression load case could not be verified"),
             },
         }
+    }
+
+    fn solve_bearings(
+        &mut self,
+        problem: &dyn ProblemInput,
+        workspace: &mut dyn crate::equilibrium::SolverWorkspace,
+    ) -> Result<bool> {
+        let Self::Prove {
+            proof, remaining, ..
+        } = self
+        else {
+            return Ok(false);
+        };
+        let reactions =
+            crate::equilibrium::solve_compression_witness(problem, workspace, *remaining)?;
+        *remaining -= reactions.len();
+        proof.cases.push(LoadEvidence::Compression(reactions));
+        Ok(true)
     }
 
     fn finish(&mut self) -> Result<()> {
@@ -401,6 +447,18 @@ pub fn prove_publication(
     tolerances: StaticTolerances,
     measurements: &crate::physical::ConnectionMeasurements,
 ) -> Result<StabilityProof> {
+    prove_publication_with_encoding(bricks, joints, anchors, tolerances, measurements, false)
+}
+
+/// Use sparse equilibrium only if the receiving verifier advertised support.
+pub fn prove_publication_with_encoding(
+    bricks: &[Brick],
+    joints: Vec<crate::JointSpec>,
+    anchors: &[u32],
+    tolerances: StaticTolerances,
+    measurements: &crate::physical::ConnectionMeasurements,
+    sparse_equilibrium: bool,
+) -> Result<StabilityProof> {
     use crate::equilibrium::SolverWorkspace;
     ensure!(
         bricks.len() <= crate::certification::MAX_DRAFT_BODIES,
@@ -432,6 +490,7 @@ pub fn prove_publication(
         StabilityTask::Prove {
             proof: &mut proof,
             remaining: MAX_REACTIONS,
+            sparse_equilibrium,
         },
     )?;
     Ok(proof)
@@ -802,9 +861,21 @@ fn certify_input_components(
             if compression && stability_task.compression(problem, workspace, &bearings, evidence)? {
                 continue;
             }
+            let bearing_error = match stability_task.solve_bearings(problem, workspace) {
+                Ok(true) => continue,
+                Ok(false) => None,
+                Err(error) => Some(error),
+            };
             let certificate = stability_task
                 .equilibrium(problem, workspace, evidence)
                 .map_err(|error| {
+                    let error = if let Some(bearing_error) = &bearing_error {
+                        error.context(format!(
+                            "Contact-only candidate did not certify: {bearing_error:#}"
+                        ))
+                    } else {
+                        error
+                    };
                     if horizontal == DVec2::ZERO {
                         error
                     } else {
@@ -1195,6 +1266,28 @@ pub fn compression_issue(
         measurements,
         &mut MemoryValidationState::default(),
         StaticLoad::GRAVITY,
+    )
+}
+
+/// Inspect the constructive bearing check at one publication-range lateral
+/// acceleration. A failed construction of reactions is diagnostic, not proof
+/// that the complete equilibrium problem is infeasible.
+pub fn compression_issue_at_load(
+    bricks: &[Brick],
+    tol: StaticTolerances,
+    measurements: &crate::physical::ConnectionMeasurements,
+    horizontal_g: DVec2,
+) -> Result<Option<CompressionIssue>> {
+    ensure!(
+        horizontal_g.is_finite() && horizontal_g.length() <= crate::shake::PEAK_ACCELERATION_G,
+        "Lateral acceleration must be finite and inside the publication load range"
+    );
+    compression_issue_input(
+        &input::SliceInput::new(bricks),
+        tol,
+        measurements,
+        &mut MemoryValidationState::default(),
+        StaticLoad::with_horizontal_g(horizontal_g),
     )
 }
 

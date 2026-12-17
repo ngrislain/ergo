@@ -153,7 +153,11 @@ in bounded chunks, constructs the physical index and proof locally, and
 records a pending write only immediately before the certified PATCH. Proofs
 cover gravity and the required extreme lateral cases for every component,
 using sparse contact/ground reactions for compression and canonical reaction
-vectors for general equilibrium. The draft is limited to 100,000 bodies;
+vectors for general equilibrium. A draft response with
+`Ergo-Sparse-Equilibrium: 1` also accepts `sparse_equilibrium` cases as sorted,
+unique `[column, value]` pairs. Unlisted columns are zero. Without the header,
+the client sends general equilibrium in the original dense format. Both
+encodings use the same independent checks. The draft is limited to 100,000 bodies;
 submitted proofs have a four-million-reaction limit and the ordinary HTTP byte
 limits. A local solve that cannot certify the draft stops before submission.
 

@@ -42,6 +42,16 @@ must balance force and moment for every body and respect all contact and joint
 limits. The certified endpoint never substitutes a server solve for invalid or
 missing evidence.
 
+When the constructive compression check cannot allocate the load, the native
+client can try a bounded solve using contact and ground reactions. It balances
+the component simultaneously along the required load direction. For a limb or
+accessory attached through a single load-bearing joint with no contact of its
+own, the client can compute that joint's force and torque directly and transfer
+the load to the attached body before solving for bearing reactions. The
+result remains a full equilibrium witness in the original column order. Every
+candidate must pass `WitnessVerifier`; if it cannot certify, the client uses
+the ordinary equilibrium solver.
+
 Assembly imports run the same affected-domain validator in
 [`Service::import`](../crates/server/src/shared/mod.rs). Private
 `POST /api/worlds` snapshots call
