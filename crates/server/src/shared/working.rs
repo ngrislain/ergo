@@ -749,20 +749,19 @@ impl Working {
         &mut self,
         affected: &BTreeSet<ContentId>,
     ) -> SharedResult<Option<ValidationReport>> {
-        self.validate_edit(affected, None).await
+        self.validate_edit(affected, None, None).await
     }
 
     pub(super) async fn validate_edit(
         &mut self,
         affected: &BTreeSet<ContentId>,
         proof: Option<StabilityProof>,
+        domain: Option<&[ergo_world::certification::Member]>,
     ) -> SharedResult<Option<ValidationReport>> {
         let ValidationDraft {
             input,
             mut constraints,
-        } = self
-            .validation_draft(affected, proof.is_some(), false)
-            .await?;
+        } = self.validation_input(affected, domain).await?;
         if input.is_empty() {
             if let Some(proof) = &proof {
                 proof.check_limits(0)?;
@@ -790,13 +789,12 @@ impl Working {
         }).await.map_err(anyhow::Error::from)??))
     }
 
-    pub(super) async fn validation_draft(
+    async fn validation_input(
         &mut self,
         affected: &BTreeSet<ContentId>,
-        stable_order: bool,
-        stream_only: bool,
+        domain: Option<&[ergo_world::certification::Member]>,
     ) -> SharedResult<ValidationDraft> {
-        if stable_order && affected.len() > ergo_world::certification::MAX_DRAFT_BODIES {
+        if domain.is_some() && affected.len() > ergo_world::certification::MAX_DRAFT_BODIES {
             return Err(SharedError::working_limit("client certification draft"));
         }
         // Validation builds its own bounds index. Make the discovery reference
@@ -819,14 +817,10 @@ impl Working {
             }
         }
         use super::validation_input::NativeValidationInput;
-        let mut input = if stream_only {
-            NativeValidationInput::for_draft(&self.tx)?
-        } else {
-            NativeValidationInput::new(&self.tx)?
-        };
-        let ordered: Box<dyn Iterator<Item = &ContentId> + Send> = if stable_order {
-            // The preview and final write stage fresh births independently.
-            // Assembly/local IDs are stable across those two executions.
+        let mut input = NativeValidationInput::new(&self.tx)?;
+        let ordered: Box<dyn Iterator<Item = &ContentId> + Send> = if let Some(domain) = domain {
+            // The client can order proposed pieces by assembly/local ID
+            // before the server allocates new births.
             let mut order = BTreeMap::new();
             for id in affected {
                 if let Some(piece) = self.piece(id).await? {
@@ -836,6 +830,13 @@ impl Working {
                     );
                 }
             }
+            ensure!(
+                order.len() == domain.len()
+                    && order.keys().zip(domain).all(|((assembly, id), member)| {
+                        assembly.as_str() == member.assembly && *id == member.local_id
+                    }),
+                "Client certification domain differs from the complete affected domain"
+            );
             Box::new(order.into_values())
         } else {
             Box::new(affected.iter())
@@ -851,7 +852,8 @@ impl Working {
         let input = input.finish()?;
         let state = super::validation_workspace::NativeValidationState::new(&self.tx)?;
         let mut constraints = ValidationConstraints::new(Box::new(state));
-        let mut ordered_joints = stable_order
+        let mut ordered_joints = domain
+            .is_some()
             .then(|| self.tx.local_map::<u64, ergo_world::JointSpec>())
             .transpose()?;
         for row in self.joints.iter() {
@@ -883,7 +885,7 @@ impl Working {
         for row in self.fixed.iter() {
             let (id, _) = row?;
             if let Some(id) = input.local_id(&id)? {
-                if stable_order {
+                if domain.is_some() {
                     ordered_anchors.insert(id);
                 } else {
                     constraints.push_anchor(id)?;

@@ -1,5 +1,5 @@
 //! Production workspaces are caches of an S3-backed assembly, not private forks.
-use crate::publish::{Publisher, RemoteFailure, encode_request};
+use crate::publish::{Publisher, RemoteFailure};
 use anyhow::{Context, Result, bail, ensure};
 use ergo_world::WorldExport;
 use reqwest::Method;
@@ -42,12 +42,6 @@ pub(crate) struct PreparedEdit {
     body: Vec<u8>,
 }
 
-#[derive(Serialize)]
-struct CertifiedEdit<'a> {
-    edit: Value,
-    draft: String,
-    proof: &'a ergo_world::certification::StabilityProof,
-}
 fn first_id() -> u64 {
     1
 }
@@ -398,25 +392,24 @@ impl Publisher {
         let Some(assembly) = &binding.assembly_id else {
             return Ok(None);
         };
+        ensure!(
+            binding.client_certification,
+            "Open the workspace on a server that supports indexed certification before editing"
+        );
         let delta = ergo_world::authoring::Delta::between(before, scene, &binding.versions)?;
-        let mut endpoint = format!(
-            "/api/shared-worlds/{}/assemblies/{assembly}/workspace",
+        let endpoint = format!(
+            "/api/shared-worlds/{}/assemblies/{assembly}/workspace/certification",
             binding.world_id
         );
-        let edit = json!({"base":binding.base_revision,"delta":delta});
-        let body = if binding.client_certification {
-            endpoint.push_str("/certification");
-            let (draft, proof) = self
-                .certify_edit(&endpoint, edit.clone(), &binding.base_revision)
-                .await?;
-            encode_request(&CertifiedEdit {
-                edit,
-                draft,
-                proof: &proof,
-            })?
-        } else {
-            encode_request(&edit)?
-        };
+        let body = self
+            .indexed_edit(
+                &binding.world_id,
+                assembly,
+                &binding.base_revision,
+                before,
+                delta,
+            )
+            .await?;
         Ok(Some(PreparedEdit { endpoint, body }))
     }
 

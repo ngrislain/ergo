@@ -131,31 +131,27 @@ not treat the page cache as the whole model.
 
 ### Client-certified sparse edits
 
-A manifest advertising `client_certification:"ergo-edit-certification-1"`
-supports two operations on `.../workspace/certification`:
+Native MCP requires `client_certification:"ergo-indexed-certification-1"` for
+shared edits. `GET /api/shared-worlds/{world}/certification-input?revision=CID`
+serves the frozen model and the bounded external joint index. Additional reads select
+packed cells (`cells`, up to eight coordinates) or the assembly rules, member
+IDs, and birth IDs needed to follow explicit dependencies. An unpacked cell
+uses its spatial reference index. All reads use the same accepted revision.
+The client builds spatial indexes over the returned cells, deduplicates
+replicas, applies the pending delta locally, and follows dependencies before
+and after the edit. It computes the equilibrium proof over the resulting
+domain without first asking the server to stage the edit.
 
-1. `POST {base,delta}` stages and discovers the complete old/new affected domain
-   without publishing. It streams `application/x-ndjson`: a header with the
-   draft ID, pinned revision, frozen measurements, tolerances and record counts,
-   followed in order by normalized brick, explicit joint, and anchor records and
-   a `complete` terminator. The server releases the read transaction before
-   streaming the staged records. An incomplete response cannot be certified.
-2. `PATCH {edit:{base,delta},draft,proof}` checks that the draft identifies this
-   exact edit, revision and authenticated editor. The server stages the edit
-   again from the accepted base, independently derives the complete domain and
-   verifies geometry, constraints, permissions, and every required load case.
-   It verifies reactions without running a numerical solver, then publishes
-   through the ordinary conditional commit. A stale or invalid proof cannot
-   publish; no automatic retry or solver fallback occurs on this path.
-
-The native MCP bridge uses this protocol when advertised. It reads the draft
-in bounded chunks, constructs the physical index and proof locally, and
-records a pending write only immediately before the certified PATCH. Proofs
-cover gravity and the required extreme lateral cases for every component,
-using sparse contact/ground reactions for compression and canonical reaction
-vectors for general equilibrium. The draft is limited to 100,000 bodies;
-submitted proofs have a four-million-reaction limit and the ordinary HTTP byte
-limits. A local solve that cannot certify the draft stops before submission.
+`PATCH .../workspace/certification` submits `{edit,domain,proof}`.
+The domain lists the live affected members in stable assembly/local-ID order.
+The server independently checks complete domain coverage, geometry, the
+client's reactions, and permissions before the ordinary conditional commit.
+Proofs cover gravity and the required lateral cases. The client reads up to
+512 cells and 100,000 distinct bodies per edit, and proofs are limited to four
+million reactions. Incomplete reads, exceeded limits, and inconclusive local
+solves stop before the write. The bridge records a pending write immediately
+before the certified PATCH. The old server-side draft request is removed;
+upgrade the server and native bridge together and reopen existing workspaces.
 
 ## Forward migration
 

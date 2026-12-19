@@ -5,8 +5,12 @@ use anyhow::{Context, Result, ensure};
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     ensure!(
-        args.len() == 3 && args[0] == "--library",
-        "Usage: validate_native --library LIBRARY.json CONSTRUCTION.json"
+        (args.len() == 3
+            || args.len() == 4
+                && ["--client-proof", "--sparse-client-proof"].contains(&args[3].as_str())
+            || args.len() == 6 && args[3] == "--compression-load")
+            && args[0] == "--library",
+        "Usage: validate_native --library LIBRARY.json CONSTRUCTION.json [--client-proof | --sparse-client-proof | --compression-load X_G Z_G]"
     );
     // The same synthesized part library the server installs supplies masses,
     // bounds and connectors; there is no built-in fallback.
@@ -27,6 +31,37 @@ fn main() -> Result<()> {
         }
     };
     let measurements = ergo_world::physical::ConnectionMeasurements::default();
+    if args.len() == 4 {
+        measurements.normalize_scene(&mut scene)?;
+        let proof = ergo_world::validation::prove_publication_with_encoding(
+            &scene.bricks,
+            scene.joints,
+            &scene.fixed_bricks,
+            Default::default(),
+            &measurements,
+            args[3] == "--sparse-client-proof",
+        )?;
+        println!(
+            "{}",
+            serde_json::json!({"brick_count":scene.bricks.len(),"verified_load_cases":proof.cases.len(),"published":false})
+        );
+        return Ok(());
+    }
+    if args.len() == 6 {
+        let load = glam::DVec2::new(args[4].parse()?, args[5].parse()?);
+        measurements.normalize_scene(&mut scene)?;
+        let issue = ergo_world::validation::compression_issue_at_load(
+            &scene.bricks,
+            Default::default(),
+            &measurements,
+            load,
+        )?;
+        println!(
+            "{}",
+            serde_json::json!({"load_g":load.to_array(),"compression_issue":issue,"published":false})
+        );
+        return Ok(());
+    }
     let result =
         ergo_world::validation::validate_publication(&mut scene, Default::default(), &measurements);
     let value = match result {

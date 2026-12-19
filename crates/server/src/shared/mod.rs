@@ -11,6 +11,7 @@ mod authoring_pages;
 mod bulk;
 pub(crate) mod catalog;
 mod cell_lookup_cache;
+mod certification_input;
 mod edits;
 mod equilibrium_workspace;
 mod events;
@@ -918,6 +919,10 @@ pub fn routes() -> Router<AppState> {
         .route("/api/shared-worlds/{id}", get(head))
         .route("/api/shared-worlds/{id}/view", get(view::view))
         .route(
+            "/api/shared-worlds/{id}/certification-input",
+            get(certification_input::read),
+        )
+        .route(
             "/api/shared-worlds/{id}/assemblies",
             get(authoring::list).post(import),
         )
@@ -927,7 +932,7 @@ pub fn routes() -> Router<AppState> {
         )
         .route(
             "/api/shared-worlds/{id}/assemblies/{assembly}/workspace/certification",
-            post(edits::certification_draft).patch(edits::certified_edit),
+            axum::routing::patch(edits::certified_edit),
         )
         .route(
             "/api/shared-worlds/{id}/assemblies/{assembly}/workspace/pages",

@@ -40,7 +40,8 @@ mod verification;
 #[path = "equilibrium_workspace.rs"]
 mod workspace;
 pub(crate) use equilibrium_bearing::{
-    BearingReaction, compression_witness, verify_compression_witness,
+    BearingReaction, compression_witness, solve_compression_witness, verify_compression_witness,
+    verify_sparse_equilibrium_witness,
 };
 pub use input::{ProblemInput, ProblemSize, StoredProblem};
 pub use partitioned::{PartitionOptions, certify_partitioned, certify_partitioned_with_workspace};
@@ -799,8 +800,16 @@ pub(crate) fn solve_witness(
         Layout::of_input(problem).columns <= remaining,
         "Stability proof exceeds its reaction budget"
     );
+    let bearing_error =
+        match equilibrium_bearing::solve_joint_bearing_witness(problem, workspace, remaining) {
+            Ok(candidate) => return Ok(candidate),
+            Err(error) => error,
+        };
     let mut reactions = Vec::new();
-    let certificate = certify_input(problem, workspace, Some(&mut reactions))?;
+    let certificate =
+        certify_input(problem, workspace, Some(&mut reactions)).with_context(|| {
+            format!("Joint and bearing candidate did not certify: {bearing_error:#}")
+        })?;
     Ok((certificate, reactions))
 }
 
@@ -1351,6 +1360,16 @@ mod tests {
             load: StaticLoad::with_horizontal_g(DVec2::new(0.006, -0.004)),
         };
         certify(&p).unwrap();
+        let mut workspace = MemoryWorkspace::default();
+        let reactions = solve_compression_witness(&p, &mut workspace, 16).unwrap();
+        assert!(!reactions.is_empty());
+        assert!(reactions.iter().all(|(_, force)| *force > 0.));
+        assert_eq!(
+            verify_compression_witness(&p, &reactions, &mut workspace)
+                .unwrap()
+                .loaded_joints,
+            0
+        );
         let certificate = certify_partitioned(
             &p,
             PartitionOptions {
@@ -1369,6 +1388,7 @@ mod tests {
             bricks: Bodies::all(&shifted),
             ..p
         };
+        assert!(solve_compression_witness(&impossible, &mut workspace, 16).is_err());
         assert!(
             certify_partitioned(
                 &impossible,
@@ -1379,6 +1399,61 @@ mod tests {
                 }
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn joint_only_leaves_transfer_load_and_preserve_joint_capacity_checks() {
+        let mut demo = crate::demo::Demo::new();
+        demo.add("3001", 4, 0., 0., 0.);
+        demo.add("3005", 4, 3., 2., 0.);
+        demo.add("3005", 4, 4., 3., 0.);
+        let [base, arm, tool] = demo.bricks.as_slice() else {
+            unreachable!()
+        };
+        let joints = [
+            hinge(base.id, arm.id, 3., 0.01),
+            hinge(tool.id, arm.id, 4., 0.01),
+        ];
+        let p = Problem {
+            supports: vec![
+                (0, DVec3::ZERO),
+                (0, DVec3::new(4., 0., 0.)),
+                (0, DVec3::new(4., 0., 2.)),
+                (0, DVec3::new(0., 0., 2.)),
+            ],
+            masses: vec![0.02, 0.001, 0.001],
+            load: StaticLoad::with_horizontal_g(DVec2::new(0.006, -0.004)),
+            ..problem(&demo.bricks, &joints, vec![])
+        };
+        let mut workspace = MemoryWorkspace::default();
+        assert!(solve_compression_witness(&p, &mut workspace, 16).is_err());
+        let (certificate, witness) =
+            equilibrium_bearing::solve_joint_bearing_witness(&p, &mut workspace, 16).unwrap();
+        assert_eq!(certificate.loaded_joints, 2);
+        let mut sparse: Vec<_> = witness
+            .iter()
+            .enumerate()
+            .filter(|&(_, &force)| force != 0.)
+            .map(|(i, &force)| (i as u32, force))
+            .collect();
+        assert_eq!(
+            verify_sparse_equilibrium_witness(&p, &sparse, &mut workspace)
+                .unwrap()
+                .loaded_joints,
+            2
+        );
+        sparse.insert(0, sparse[0]);
+        assert!(verify_sparse_equilibrium_witness(&p, &sparse, &mut workspace).is_err());
+        sparse.remove(0);
+        let mut weak = joints.clone();
+        weak[1].friction_torque = Some(0.);
+        let weak_problem = Problem { joints: &weak, ..p };
+        assert!(verify_witness(&weak_problem, &witness, &mut workspace).is_err());
+        assert!(verify_sparse_equilibrium_witness(&weak_problem, &sparse, &mut workspace).is_err());
+        assert!(
+            equilibrium_bearing::solve_joint_bearing_witness(&weak_problem, &mut workspace, 16)
+                .is_err()
         );
     }
 

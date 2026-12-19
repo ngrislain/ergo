@@ -249,6 +249,12 @@ accepted publication receipts. The current command checks gravity and the
 seeded lateral loads on the supplied scene and local library. Its result cannot
 account for unseen neighbouring constructions or the current shared revision.
 
+To isolate a failed bearing check, add `--compression-load X_G Z_G`, using the
+solver's reported X/Z acceleration in units of gravity. The probe reports the
+brick, loaded center, and bearing polygon without running the general solver.
+Use `--client-proof` to exercise the native MCP certificate path on the local
+scene. Neither mode publishes.
+
 ## GitHub releases
 
 Workspace/native/package versions match; the site has its own version. Inspect

@@ -2,6 +2,21 @@
 
 ## [Unreleased]
 
+### Changed
+
+- MCP builds sparse-edit stability proofs locally from revision-pinned indexed
+  cells. Upgrade the server and the native bridge together.
+
+### Fixed
+
+- Native MCP certification can solve a bounded contact-only balance when the
+  fast constructive bearing check cannot distribute the load. The result
+  still requires independent verification.
+- The native client can calculate joint loads for unsupported limbs and
+  accessories before solving for bearings, then verify the full equilibrium.
+- Certified edits can omit zero reactions from general equilibrium proofs when
+  the server advertises support. Existing dense proofs remain supported.
+
 ## [v0.11.0] — 2026-12-14
 
 ### Added
