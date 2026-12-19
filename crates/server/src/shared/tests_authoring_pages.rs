@@ -45,115 +45,129 @@ fn query(values: &[(&str, String)]) -> String {
 }
 
 #[tokio::test]
-async fn certified_sparse_edit_streams_the_draft_and_checks_untrusted_reactions() {
-    check_certified_edit(false).await;
-}
-
-#[tokio::test]
-async fn certified_sparse_equilibrium_checks_untrusted_reactions() {
-    check_certified_edit(true).await;
-}
-
-async fn check_certified_edit(sparse_equilibrium: bool) {
-    use axum::{
-        body::{Body, to_bytes},
-        http::Request,
+async fn indexed_certification_reads_pinned_cells_and_checks_the_client_domain() {
+    use ergo_world::certification::{
+        AssemblyRules, Cell, FrozenModel, InputPage, LoadEvidence, Member,
     };
-    use ergo_world::certification::{DraftRecord, LoadEvidence, SPARSE_EQUILIBRIUM_HEADER};
     use serde_json::json;
-    use tower::ServiceExt;
 
     let service = service();
-    let mut source = scene(20.);
-    source.bricks.truncate(1);
+    let mut source = scene(127.);
+    source.fixed_bricks.push(1);
+    source.groups.push(ergo_world::groups::Group {
+        id: 1,
+        name: "Support".into(),
+        members: vec![ergo_world::groups::Member::Piece { id: 1 }],
+        pivot_world: source.bricks[0].position,
+    });
     let (head, imported) = seeded(&service, source.clone()).await;
     let (app, headers) = http(&service);
-    let root = format!(
-        "/api/shared-worlds/{}/assemblies/{}/workspace",
-        head.id, imported.assembly
+    let (base, assembly) = (&imported.accepted.revision, &imported.assembly);
+    let world = format!("/api/shared-worlds/{}", head.id);
+    let inputs = format!("{world}/certification-input");
+    let read = |selector: &[(&str, String)]| {
+        let mut values = vec![("revision", base.to_string())];
+        values.extend_from_slice(selector);
+        format!("{inputs}?{}", query(&values))
+    };
+    let coords: Vec<_> = ergo_world::partition(&source.bricks[..1])
+        .unwrap()
+        .into_keys()
+        .collect();
+    assert_eq!(
+        coords
+            .iter()
+            .map(|coord| coord.0)
+            .collect::<BTreeSet<_>>()
+            .len(),
+        2
     );
-    let endpoint = format!("{root}/certification");
+    let path = read(&[("cells", serde_json::to_string(&coords).unwrap())]);
+    let (status, value) = super::json(&app, "GET", &path, &headers, None).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    let cells: InputPage<Vec<Cell>> = serde_json::from_value(value).unwrap();
+    assert_eq!(cells.revision, base.as_str());
+    assert_eq!(
+        cells.data.iter().map(|cell| cell.coord).collect::<Vec<_>>(),
+        coords
+    );
+    let occupied: Vec<_> = cells
+        .data
+        .iter()
+        .filter(|cell| !cell.poses.is_empty())
+        .collect();
+    assert_eq!(occupied.len(), 2);
+    for cell in occupied {
+        assert_eq!(cell.poses.len(), 1);
+        assert_eq!(cell.poses[0].birth, imported.pieces[&1].as_str());
+    }
+
+    let (status, value) = super::json(
+        &app,
+        "GET",
+        &read(&[("rules", assembly.to_string())]),
+        &headers,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    let rules: InputPage<AssemblyRules> = serde_json::from_value(value).unwrap();
+    assert_eq!(rules.data.anchors, [1]);
+    assert_eq!(rules.data.groups[0].members, source.groups[0].members);
+    let (status, value) = super::json(&app, "GET", &read(&[]), &headers, None).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    let model: InputPage<FrozenModel> = serde_json::from_value(value).unwrap();
+
     let mut after = source.clone();
     let mut new = source.bricks[0].clone();
-    new.id = 2;
+    new.id = 3;
     new.translated(glam::DVec3::Y);
-    after.bricks.push(new);
-    // Include an explicit anchor in both the streamed draft and verifier's
-    // canonical problem, even if the client finds a contact-only witness.
-    after.fixed_bricks.push(1);
+    after.bricks.push(new.clone());
     let delta =
         ergo_world::authoring::Delta::between(&source, &after, &Default::default()).unwrap();
-    let edit = json!({"base":imported.accepted.revision,"delta":delta});
-
-    let mut request = Request::post(&endpoint)
-        .header("content-type", "application/json")
-        .body(Body::from(edit.to_string()))
-        .unwrap();
-    request.headers_mut().extend(headers.clone());
-    let response = app.clone().oneshot(request).await.unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
-    assert_eq!(
-        response.headers()["content-type"],
-        ergo_world::certification::CONTENT_TYPE
-    );
-    assert_eq!(response.headers()["cache-control"], "no-store");
-    assert_eq!(response.headers()[SPARSE_EQUILIBRIUM_HEADER], "1");
-    let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
-    let mut rows = std::str::from_utf8(&bytes)
-        .unwrap()
-        .lines()
-        .map(|line| serde_json::from_str::<DraftRecord>(line).unwrap());
-    let Some(DraftRecord::Header(header)) = rows.next() else {
-        panic!("Missing draft header")
-    };
-    assert_eq!(header.body_count, 2);
-    assert_eq!(header.base_revision, imported.accepted.revision.as_str());
-    let mut bricks = Vec::new();
-    let mut joints = Vec::new();
-    let mut anchors = Vec::new();
-    let mut complete = false;
-    for row in rows {
-        assert!(!complete);
-        match row {
-            DraftRecord::Brick(brick) => bricks.push(brick),
-            DraftRecord::Joint(joint) => joints.push(joint),
-            DraftRecord::Anchor(anchor) => anchors.push(anchor),
-            DraftRecord::Complete => complete = true,
-            DraftRecord::Header(_) => panic!("Duplicate draft header"),
-        }
+    let mut bodies = vec![
+        cells
+            .data
+            .into_iter()
+            .flat_map(|cell| cell.poses)
+            .next()
+            .unwrap()
+            .into_body(&model.data.measurements)
+            .unwrap(),
+        new,
+    ];
+    for (i, brick) in bodies.iter_mut().enumerate() {
+        brick.id = i as u32 + 1;
+        model.data.measurements.normalize_brick(brick).unwrap();
     }
-    assert!(complete);
-    let (_, manifest) = super::json(&app, "GET", &root, &headers, None).await;
-    assert_eq!(manifest["base_revision"], header.base_revision);
-
     let mut proof = validation::prove_publication_with_encoding(
-        &bricks,
-        joints,
-        &anchors,
-        header.tolerances,
-        &header.measurements,
-        sparse_equilibrium,
+        &bodies,
+        vec![],
+        &rules.data.anchors,
+        model.data.tolerances,
+        &model.data.measurements,
+        true,
     )
     .unwrap();
     assert!(!proof.cases.is_empty());
-    if sparse_equilibrium {
-        for case in &mut proof.cases {
-            if let LoadEvidence::Compression(reactions) = case {
-                *case = LoadEvidence::SparseEquilibrium(std::mem::take(reactions));
-            }
-            assert!(matches!(case, LoadEvidence::SparseEquilibrium(_)));
+    for case in &mut proof.cases {
+        if let LoadEvidence::Compression(reactions) = case {
+            *case = LoadEvidence::SparseEquilibrium(std::mem::take(reactions));
         }
+        assert!(matches!(case, LoadEvidence::SparseEquilibrium(_)));
     }
-    let valid = json!({"edit":edit,"draft":header.draft,"proof":proof});
+    let domain: Vec<_> = [1, 3]
+        .into_iter()
+        .map(|local_id| Member {
+            assembly: assembly.to_string(),
+            local_id,
+        })
+        .collect();
+    let endpoint = format!("{world}/assemblies/{assembly}/workspace/certification");
+    let valid = json!({"edit":{"base":base,"delta":delta},"domain":domain,"proof":proof});
     let mut forged = valid.clone();
     for load in forged["proof"]["cases"].as_array_mut().unwrap() {
-        let dense = load["kind"] == "equilibrium";
-        let reactions = load["reactions"].as_array_mut().unwrap();
-        if dense {
-            reactions.fill(json!(0.));
-        } else {
-            reactions.clear();
-        }
+        load["reactions"] = json!([]);
     }
     let (status, rejection) = super::json(&app, "PATCH", &endpoint, &headers, Some(forged)).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{rejection}");
@@ -163,23 +177,39 @@ async fn check_certified_edit(sparse_equilibrium: bool) {
             .unwrap()
             .contains("not in equilibrium")
     );
-    let mut stale = valid.clone();
-    stale["draft"] = json!(ContentId::of(b"other draft"));
-    let (status, _) = super::json(&app, "PATCH", &endpoint, &headers, Some(stale)).await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
-    let (_, manifest) = super::json(&app, "GET", &root, &headers, None).await;
-    assert_eq!(manifest["base_revision"], header.base_revision);
-
+    let mut incomplete = valid.clone();
+    // Claim another existing piece in place of a real affected member.
+    incomplete["domain"][0]["local_id"] = json!(2);
+    let (status, rejection) =
+        super::json(&app, "PATCH", &endpoint, &headers, Some(incomplete)).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{rejection}");
+    assert!(
+        rejection["error"]
+            .as_str()
+            .unwrap()
+            .contains("complete affected domain")
+    );
     let (status, accepted) =
         super::json(&app, "PATCH", &endpoint, &headers, Some(valid.clone())).await;
     assert_eq!(status, StatusCode::OK, "{accepted}");
-    assert!(accepted["pieces"]["2"].is_string());
     assert_eq!(
         accepted["accepted"]["audit"]["validation"]["equilibrium_solver"]["local_solves"],
         0
     );
+    assert!(accepted["pieces"]["3"].is_string());
     let (status, _) = super::json(&app, "PATCH", &endpoint, &headers, Some(valid)).await;
     assert_eq!(status, StatusCode::CONFLICT);
+
+    let (_, value) = super::json(&app, "GET", &path, &headers, None).await;
+    let pinned: InputPage<Vec<Cell>> = serde_json::from_value(value).unwrap();
+    assert_eq!(
+        pinned
+            .data
+            .iter()
+            .map(|cell| cell.poses.len())
+            .sum::<usize>(),
+        2
+    );
 }
 
 #[tokio::test]

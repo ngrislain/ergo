@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Changed
+
+- MCP builds sparse-edit stability proofs locally from revision-pinned indexed
+  cells. Upgrade the server and the native bridge together.
+
 ### Fixed
 
 - Native MCP certification can solve a bounded contact-only balance when the

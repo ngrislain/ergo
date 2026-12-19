@@ -61,10 +61,10 @@ job API, private cache files, part I/O and authenticated remote requests. A sing
 continuously driven Tokio runtime serves browser jobs while stdio waits.
 
 Native remote handlers open shared constructions, read allowance/last-position
-context and publish validated edits. For supported sparse edits, the native
-bridge reads a streamed draft, builds the local spatial index and computes the
-stability proof before sending the write. It does not render or run rigid-body
-dynamics.
+context and publish validated edits. For indexed sparse edits, the native
+bridge reads revision-pinned packed cells and rules, indexes the bodies, finds
+the affected domain and computes the stability proof before sending the write.
+The bridge does not render or run rigid-body dynamics.
 Browser jobs return actual WebGL PNGs, not generated concept illustrations.
 Publication credentials remain in the native process, outside local WASM.
 
@@ -126,11 +126,11 @@ no partial island result is published. Shared validation infers joints once, aft
 frozen-model normalization, through this same gate rather than a preliminary copy.
 
 For [client-certified sparse edits](paged-authoring.md#client-certified-sparse-edits),
-the server still derives the complete domain, verifies canonical geometry and
-verifies every load case. The server checks the client's contact and joint
-reactions with the independent witness verifier; the native client constructs
-or solves for them. Imports, direct commit requests and ordinary workspace
-PATCHes continue to use the server solver.
+the server checks the proposed domain against the complete affected domain
+during the write, verifies canonical geometry and checks every load case with
+the independent witness verifier. The native client constructs or solves for
+the contact and joint reactions. Imports, direct commit requests and ordinary
+workspace PATCHes continue to use the server solver.
 
 Audit and model/policy links publish with the accepted head. An uncertain write is
 fenced and not blindly retried. See [validation](validation-gates.md),

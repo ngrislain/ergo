@@ -235,11 +235,11 @@ server resolves IDs against the staged assembly and checks them against its own
 spatial graph. Omissions and incorrect pairs cannot change the affected set.
 The edit response still reports the server's structural validation.
 
-With a matching server, native MCP delegates sparse-edit stability computation
-to the bridge. The bridge streams a [validation draft](paged-authoring.md#client-certified-sparse-edits),
-computes its proof locally and submits it for independent server verification.
-If local certification fails, the bridge keeps the accepted revision and
-reports the failure without sending a publication request.
+With indexed certification, the native MCP bridge reads
+[packed cells and rules](paged-authoring.md#client-certified-sparse-edits),
+finds the affected domain and computes its proof locally. The server verifies
+domain coverage and the proof on submission. If local certification fails, the
+bridge keeps the accepted revision and does not send a publication request.
 
 - Invalid MCP edits restore the preceding accepted cache; no successful shared
   mutation is reported. The browser can retain a clearly labeled **Preview only**

@@ -1,38 +1,90 @@
 //! Transport for proposing, but never authorizing, a certified shared edit.
-use crate::{Brick, JointSpec, physical::ConnectionMeasurements, validation::StaticTolerances};
+use crate::{
+    Aabb, BlockCoord, Brick, JointSpec, groups::Group, physical::ConnectionMeasurements,
+    validation::StaticTolerances,
+};
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 
-pub const FORMAT: &str = "ergo-edit-certification-1";
-pub const CONTENT_TYPE: &str = "application/x-ndjson";
-pub const SPARSE_EQUILIBRIUM_HEADER: &str = "ergo-sparse-equilibrium";
+pub const FORMAT: &str = "ergo-indexed-certification-1";
+pub const CELL_BATCH: usize = 8;
+pub const MEMBER_BATCH: usize = 64;
 pub const MAX_REACTIONS: usize = 4_000_000;
 pub const MAX_DRAFT_BODIES: usize = 100_000;
 pub const MAX_DRAFT_BYTES: usize = 128 * 1024 * 1024;
 
-/// Counts and frozen inputs for the bounded stream that follows. Drafts do
-/// not publish objects or authorize changes to the world.
-#[derive(Serialize, Deserialize)]
+/// Stable proof ordering independent of the server's allocation of new births.
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct DraftHeader {
-    pub format: String,
-    pub draft: String,
-    pub base_revision: String,
-    pub body_count: usize,
-    pub joint_count: usize,
-    pub anchor_count: usize,
-    pub tolerances: StaticTolerances,
-    pub measurements: ConnectionMeasurements,
+pub struct Member {
+    pub assembly: String,
+    pub local_id: u32,
 }
 
 #[derive(Serialize, Deserialize)]
-#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
-pub enum DraftRecord {
-    Header(DraftHeader),
-    Brick(Brick),
-    Joint(JointSpec),
-    Anchor(u32),
-    Complete,
+pub struct Pose {
+    pub birth: String,
+    pub member: Member,
+    pub part: String,
+    pub color: u32,
+    pub rgb: Option<u32>,
+    #[serde(with = "crate::coordinates::vec3")]
+    pub position: glam::DVec3,
+    #[serde(with = "crate::coordinates::mat3")]
+    pub transform: glam::DMat3,
+    pub step: u32,
+}
+
+impl Pose {
+    pub fn into_body(self, measurements: &ConnectionMeasurements) -> Result<Brick> {
+        let bounds = Aabb::new(self.position, self.position);
+        let mut body = Brick {
+            id: self.member.local_id,
+            rgb: self.rgb.unwrap_or_else(|| crate::color_rgb(self.color)),
+            part: self.part,
+            color: self.color,
+            position: self.position,
+            transform: self.transform,
+            bounds,
+            render_bounds: bounds,
+            step: self.step,
+        };
+        measurements.normalize_brick(&mut body)?;
+        Ok(body)
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct Cell {
+    pub coord: BlockCoord,
+    pub poses: Vec<Pose>,
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub struct AssemblyRules {
+    pub joints: Vec<JointSpec>,
+    pub anchors: Vec<u32>,
+    pub groups: Vec<Group>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct ExternalJoint {
+    pub a: String,
+    pub b: String,
+    pub spec: JointSpec,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct FrozenModel {
+    pub tolerances: StaticTolerances,
+    pub measurements: ConnectionMeasurements,
+    pub external_joints: Vec<ExternalJoint>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct InputPage<T> {
+    pub revision: String,
+    pub data: T,
 }
 
 /// One result per canonical component and load case, in that order.

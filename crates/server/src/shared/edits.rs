@@ -1,16 +1,13 @@
 //! One sparse authoring mutation pipeline. Unloaded members are never inferred
 //! to be deletions. The ordinary old/new closure and publication gate remain.
 use super::*;
-use axum::{body::Body, http::header};
 use ergo_world::{
     WorldExport,
     authoring::Delta,
-    certification::{self, DraftHeader, DraftRecord, StabilityProof},
-    validation::ValidationInput,
+    certification::{self, Member, StabilityProof},
 };
 use std::time::Instant;
 use tracing::Instrument;
-use working::ValidationDraft;
 
 struct EditProgress {
     stage: &'static str,
@@ -85,8 +82,13 @@ impl EditRequest {
 #[serde(deny_unknown_fields)]
 pub(super) struct CertifiedEditRequest {
     edit: EditRequest,
-    draft: ContentId,
+    domain: Vec<Member>,
     proof: StabilityProof,
+}
+
+struct ClientProof {
+    proof: StabilityProof,
+    domain: Vec<Member>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -109,21 +111,6 @@ struct StagedEdit {
     changed: BTreeSet<ContentId>,
     affected: BTreeSet<ContentId>,
     assemblies: Vec<authoring::ReplacedAssembly>,
-}
-
-fn draft_id(
-    id: &str,
-    actor: &str,
-    assembly: &ContentId,
-    edit: &EditRequest,
-) -> SharedResult<ContentId> {
-    Ok(ContentId::of(&canonical_cbor(&(
-        certification::FORMAT,
-        id,
-        actor,
-        assembly,
-        edit,
-    ))?))
 }
 
 fn one_receipt(result: authoring::BatchReplaced, assembly: &ContentId) -> SharedResult<Imported> {
@@ -169,7 +156,7 @@ impl SharedWorlds {
         id: &str,
         actor: &str,
         request: BatchEditRequest,
-        proof: Option<StabilityProof>,
+        proof: Option<ClientProof>,
     ) -> SharedResult<authoring::BatchReplaced> {
         let span = tracing::info_span!(
             "sparse_edit",
@@ -195,7 +182,7 @@ impl SharedWorlds {
         id: &str,
         actor: &str,
         request: BatchEditRequest,
-        proof: Option<StabilityProof>,
+        proof: Option<ClientProof>,
         progress: &mut EditProgress,
     ) -> SharedResult<authoring::BatchReplaced> {
         let StagedEdit {
@@ -211,7 +198,12 @@ impl SharedWorlds {
         } else {
             "validate"
         });
-        let report = ws.validate_edit(&affected, proof).await?;
+        let (proof, domain) = proof
+            .map(|proof| (Some(proof.proof), Some(proof.domain)))
+            .unwrap_or_default();
+        let report = ws
+            .validate_edit(&affected, proof, domain.as_deref())
+            .await?;
         progress.advance("prepare");
         let graph_cells = graph.save(&mut ws).await?;
         tracing::info!(graph_cells, "Verified neighbor cells staged");
@@ -584,104 +576,6 @@ impl SharedWorlds {
             assemblies: results,
         })
     }
-
-    async fn prepare_certification(
-        &self,
-        id: &str,
-        actor: &str,
-        assembly: &ContentId,
-        edit: EditRequest,
-    ) -> SharedResult<(DraftHeader, ValidationDraft)> {
-        let digest = draft_id(id, actor, assembly, &edit)?;
-        let span = tracing::info_span!("certification_draft", world = id, base = %edit.base);
-        async {
-            let mut progress = EditProgress::new();
-            let StagedEdit {
-                mut ws,
-                base,
-                affected,
-                ..
-            } = self
-                .stage_sparse_edit(id, actor, edit.into_batch(assembly), &mut progress)
-                .await?;
-            progress.advance("prepare_draft");
-            let draft = ws.validation_draft(&affected, true, true).await?;
-            let header = DraftHeader {
-                format: certification::FORMAT.into(),
-                draft: digest.to_string(),
-                base_revision: base.to_string(),
-                body_count: draft.input.len(),
-                joint_count: draft.constraints.len(),
-                anchor_count: draft.constraints.anchor_len(),
-                tolerances: ws.model.tolerances,
-                measurements: ws.model.measurements,
-            };
-            // All streamed rows now live in the local spill maps. End the
-            // read-only transaction before sending data to a slow client.
-            ws.tx.close().await?;
-            progress.finish("draft");
-            Ok((header, draft))
-        }
-        .instrument(span)
-        .await
-    }
-}
-
-fn draft_stream(
-    header: DraftHeader,
-    draft: ValidationDraft,
-) -> impl futures::Stream<Item = anyhow::Result<Vec<u8>>> {
-    fn line(record: DraftRecord, sent: &mut usize) -> anyhow::Result<Vec<u8>> {
-        let mut bytes = serde_json::to_vec(&record)?;
-        bytes.push(b'\n');
-        *sent = sent.saturating_add(bytes.len());
-        anyhow::ensure!(
-            *sent <= certification::MAX_DRAFT_BYTES,
-            "Validation draft exceeds 128 MiB"
-        );
-        Ok(bytes)
-    }
-    async_stream::try_stream! {
-        let mut sent = 0;
-        yield line(DraftRecord::Header(header), &mut sent)?;
-        for i in 0..draft.input.len() {
-            let brick = draft.input.body(i)?.into_owned();
-            yield line(DraftRecord::Brick(brick), &mut sent)?;
-        }
-        for i in 0..draft.constraints.len() {
-            yield line(DraftRecord::Joint(draft.constraints.joint(i)?), &mut sent)?;
-        }
-        for i in 0..draft.constraints.anchor_len() {
-            yield line(DraftRecord::Anchor(draft.constraints.anchor(i)?), &mut sent)?;
-        }
-        yield line(DraftRecord::Complete, &mut sent)?;
-    }
-}
-
-pub(super) async fn certification_draft(
-    State(s): State<AppState>,
-    h: HeaderMap,
-    Path((id, assembly)): Path<(String, ContentId)>,
-    Json(edit): Json<EditRequest>,
-) -> SharedResult<Response> {
-    let actor = editor(&s, &h)?;
-    let (header, draft) = s
-        .shared
-        .prepare_certification(&id, &actor, &assembly, edit)
-        .await?;
-    let mut response = (
-        [
-            (header::CONTENT_TYPE, certification::CONTENT_TYPE),
-            (header::CACHE_CONTROL, "no-store"),
-        ],
-        Body::from_stream(draft_stream(header, draft)),
-    )
-        .into_response();
-    response.headers_mut().insert(
-        certification::SPARSE_EQUILIBRIUM_HEADER,
-        header::HeaderValue::from_static("1"),
-    );
-    Ok(response)
 }
 
 pub(super) async fn certified_edit(
@@ -692,19 +586,21 @@ pub(super) async fn certified_edit(
 ) -> SharedResult<Json<Imported>> {
     let actor = editor(&s, &h)?;
     ensure!(
-        request.draft == draft_id(&id, &actor, &assembly, &request.edit)?,
-        "Client proof is for a different edit, actor, or revision"
+        request.domain.len() <= certification::MAX_DRAFT_BODIES
+            && request.domain.windows(2).all(|pair| pair[0] < pair[1]),
+        "Invalid indexed certification domain"
     );
-    request
-        .proof
-        .check_limits(certification::MAX_DRAFT_BODIES)?;
+    request.proof.check_limits(request.domain.len())?;
     let result = s
         .shared
         .edit_with_proof(
             &id,
             &actor,
             request.edit.into_batch(&assembly),
-            Some(request.proof),
+            Some(ClientProof {
+                proof: request.proof,
+                domain: request.domain,
+            }),
         )
         .await?;
     Ok(Json(one_receipt(result, &assembly)?))

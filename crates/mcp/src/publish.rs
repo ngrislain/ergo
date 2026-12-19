@@ -12,8 +12,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-#[path = "certified_edit.rs"]
-mod certified_edit;
+#[path = "indexed_certification.rs"]
+mod indexed_certification;
 #[path = "login.rs"]
 mod login;
 
@@ -554,8 +554,7 @@ fn uses_construction_timeout(method: &Method, endpoint: &str) -> bool {
             .iter()
             .any(|suffix| endpoint.ends_with(suffix)))
         || (method == Method::PATCH && endpoint.ends_with("/workspace"))
-        || ((method == Method::POST || method == Method::PATCH)
-            && endpoint.ends_with("/workspace/certification"))
+        || (method == Method::PATCH && endpoint.ends_with("/workspace/certification"))
 }
 
 fn http_timeout(value: Option<&str>) -> Result<Duration> {
