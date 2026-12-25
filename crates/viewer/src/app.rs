@@ -138,6 +138,7 @@ struct Ui {
     signing_out: RwSignal<bool>,
     ground_attribution: RwSignal<Option<(String, String)>>,
     render_quality: RwSignal<String>,
+    fog_distance: RwSignal<f64>,
     authoring_groups: RwSignal<Vec<ergo_world::groups::Group>>,
     group_selection: RwSignal<Vec<u32>>,
     navigation: RwSignal<NavigationStatus>,
@@ -187,6 +188,7 @@ impl Ui {
             signing_out: RwSignal::new(false),
             ground_attribution: RwSignal::new(None),
             render_quality: RwSignal::new("auto".into()),
+            fog_distance: RwSignal::new(2200.),
             authoring_groups: RwSignal::new(Vec::new()),
             group_selection: RwSignal::new(Vec::new()),
             navigation: RwSignal::new(NavigationStatus::default()),
@@ -2021,6 +2023,9 @@ pub fn App() -> impl IntoView {
                         }
                         ui.count.set(r.bricks.len());
                         ui.draws.set(r.draw_calls);
+                        if ui.fog_distance.get_untracked() != r.fog_distance {
+                            ui.fog_distance.set(r.fog_distance);
+                        }
                         if ui.navigation.get_untracked() != status {
                             ui.navigation.set(status);
                         }
@@ -2249,14 +2254,30 @@ pub fn App() -> impl IntoView {
         </footer>
         <Show when=move ||!ui.fullscreen.get()><ErrorToast/></Show>
         <dialog id="local-tools" class="modal"><div class="modal-heading"><h2>"Workspace tools"</h2><button class="icon-button" aria-label="Close" on:click=move |_|close_dialog("local-tools")>"×"</button></div>
-            <button class="text-button" on:click=move |_|{close_dialog("local-tools");show_dialog("import-dialog");}>"Import construction"</button>
+            <label>"Viewing distance (fog)"
+                <input type="range" min="200" max="4096" step="1"
+                    prop:value=move ||ui.fog_distance.get().to_string()
+                    on:input=move |event|with_client(handle,|c|{
+                        if let Some(renderer)=&mut c.renderer
+                            && let Ok(distance)=event_target_value(&event).parse::<f64>()
+                        {
+                            renderer.fog_distance=distance;
+                            renderer.distance=renderer.distance.min(distance*0.9);
+                            renderer.changed();
+                            ui.fog_distance.set(distance);
+                        }
+                    })/>
+            </label>
             <Show when=move ||ui.navigation.get().mode==NavigationMode::Walk>
                 <label>"Eye height"<input id="eye-height" type="number"
                     min=ergo_client::navigation::MIN_EYE_HEIGHT max=ergo_client::navigation::MAX_EYE_HEIGHT step="0.5"
                     prop:value=move ||ui.navigation.get().eye_height.to_string()
                     on:input=move |e|with_client(handle,|c|{if let Some(r)=&mut c.renderer&&let Ok(height)=event_target_value(&e).parse(){r.set_eye_height(height);}})/></label>
             </Show>
-            <BrickInspector/><SimulationControls/>
+            <Show when=move ||ui.current.get().is_none_or(|world|world.owner!="shared")>
+                <button class="text-button" on:click=move |_|{close_dialog("local-tools");show_dialog("import-dialog");}>"Import construction"</button>
+                <BrickInspector/><SimulationControls/>
+            </Show>
         </dialog>
         <ImportDialog/><LocationDialog/><ConstraintDialog/><SolidityDialog/><GroupsDialog/>
     }
@@ -2630,9 +2651,7 @@ fn ConstructionBrowser() -> impl IntoView {
                 let policy=match value.as_str(){"high"=>ergo_client::scene::RenderPolicy::DETAILED_INTERACTIVE,"performance"=>ergo_client::scene::RenderPolicy::PERFORMANCE,_=>ergo_client::scene::RenderPolicy::INTERACTIVE};
                 ui.render_quality.set(value);with_client(handle,|client|if let Some(renderer)=&mut client.renderer{renderer.set_policy(policy);});
             }><option value="auto">"Auto"</option><option value="performance">{move ||ui.language.get().text("Low","Faible","Bajo")}</option><option value="high">{move ||ui.language.get().text("High","Élevé","Alto")}</option></select>
-            <Show when=move ||ui.current.get().is_none_or(|world|world.owner!="shared")>
-                <button class="icon-button" title="Workspace tools" aria-label="Workspace tools" on:click=move |_|show_dialog("local-tools")>"⚙"</button>
-            </Show>
+            <button class="icon-button" title="Workspace tools" aria-label="Workspace tools" on:click=move |_|show_dialog("local-tools")>"⚙"</button>
         </div>
     }
 }
@@ -2691,15 +2710,15 @@ fn CommonConstructionList() -> impl IntoView {
                     title=title disabled=move ||!ui.geometry_ready.get()||(ui.busy.get()&&!ui.navigating.get()) on:click=move |_|common::open(handle,id.clone())>
                     <span class="construction-summary"><strong>{name}</strong></span>
                 </button></li>}
-            }).collect_view()}}
-        </ul>
+             }).collect_view()}}
+            <Show when=move ||ui.common_more.get().is_some()&&(!ui.common_query.get().is_empty()||sort.get()=="distance"||ui.common_assemblies.get().len()<100)>
+                <li><button class="text-button" disabled=move ||ui.common_loading.get() on:click=move |_|common::more(handle)>{move ||ui.language.get().text("Load more","Afficher plus","Ver más")}</button></li>
+            </Show>
+         </ul>
         <Show when=move ||ui.common_loading.get()><p class="subtle compact" role="status">{move ||ui.language.get().text("Loading…","Chargement…","Cargando…")}</p></Show>
         <Show when=move ||ui.common_error.get().is_some()><p class="subtle compact construction-list-status" role="status">{move ||ui.common_error.get().unwrap_or_default()}</p></Show>
         <Show when=move ||ui.common_more.get().is_none()&&ui.common_assemblies.get().is_empty()&&!ui.common_loading.get()&&ui.common_error.get().is_none()>
             <p class="subtle compact" role="status">{move ||ui.language.get().text("No constructions found","Aucune construction","No hay construcciones")}</p>
-        </Show>
-        <Show when=move ||ui.common_more.get().is_some()&&(!ui.common_query.get().is_empty()||sort.get()=="distance"||ui.common_assemblies.get().len()<100)>
-            <button class="text-button" disabled=move ||ui.common_loading.get() on:click=move |_|common::more(handle)>{move ||ui.language.get().text("Load more","Afficher plus","Ver más")}</button>
         </Show>
         <div class="construction-export"><select aria-label="Construction export format" on:change=move |e|export_format.set(event_target_value(&e))><option value="ldraw">"LDraw / MPD"</option><option value="ergo">"Ergo JSON"</option></select>
             <button class="button map-action" disabled=move ||ui.focused_assembly.get().is_none() on:click=move |_|common::download(handle,&export_format.get_untracked())>{move ||ui.language.get().text("Download","Télécharger","Descargar")}</button>

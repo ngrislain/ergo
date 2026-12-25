@@ -34,8 +34,8 @@ with sync_playwright() as playwright:
                 url = route.request.url
                 if '/view?' in url and 'status=true' not in url:
                     route.fulfill(body=packet, content_type='application/cbor')
-                elif '/assemblies?' in url:
-                    route.fulfill(json={'items': [], 'next': None})
+                elif '/nearby-assemblies?' in url:
+                    route.fulfill(json={'items': [], 'next': None, 'revision': args.revision})
                 elif 'status=true' in url:
                     route.fulfill(json={'revision': args.revision, 'phase': None})
                 else:
@@ -47,13 +47,16 @@ with sync_playwright() as playwright:
             canvas = page.locator('#world-canvas')
             for quality, fog in [('auto', 2200), ('performance', 2200), ('auto', 800)]:
                 page.get_by_label('Render detail', exact=True).select_option(quality)
-                page.get_by_label('Viewing distance (fog)').evaluate('(input,value)=>{input.value=value;input.dispatchEvent(new Event("input",{bubbles:true}));}', str(fog))
+                page.get_by_role('button', name='Workspace tools', exact=True).click()
+                tools = page.locator('#local-tools')
+                tools.get_by_label('Viewing distance (fog)', exact=True).evaluate('(input,value)=>{input.value=value;input.dispatchEvent(new Event("input",{bubbles:true}));}', str(fog))
+                tools.get_by_role('button', name='Close', exact=True).click()
                 page.get_by_role('button', name='Fly', exact=True).click()
-                page.get_by_role('button', name='Go to a location', exact=False).click()
+                page.get_by_role('button', name='Go to GPS', exact=True).click()
                 dialog = page.locator('#location-dialog')
                 dialog.get_by_label('Latitude', exact=True).fill(str(geo['latitude'] + 82 / (128 * 3600)))
                 dialog.get_by_label('Longitude', exact=True).fill(str(geo['longitude'] + 240 / (128 * 3600)))
-                dialog.get_by_role('button', name='Go to coordinates', exact=True).click()
+                dialog.get_by_role('button', name='Go', exact=True).click()
                 page.get_by_role('button', name='Walk', exact=True).click()
                 expect(canvas).to_have_attribute('data-navigation', 'walk', timeout=30000)
                 page.wait_for_timeout(300)

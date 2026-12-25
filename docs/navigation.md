@@ -25,7 +25,8 @@ walls** bypasses lateral brick collisions in Walk and brick collisions in Fly;
 the baseplate and unloaded-cell boundary still apply. Walking keeps gravity,
 jumping and vertical support checks. The top bar offers English, French and
 Spanish for map controls, sign-in and MCP installation. Render detail is at
-the bottom of the left panel.
+the bottom of the left panel, next to the workspace tools for viewing distance
+and walking eye height.
 
 ## Live camera GPS
 

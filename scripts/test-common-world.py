@@ -139,6 +139,11 @@ with tempfile.TemporaryDirectory(prefix="ergo-common-") as directory:
         # Six current cells away: the old fixed 3x3x3 view loses this neighbour
         # despite it being comfortably inside the default viewing distance.
         assert neighbor.call("place_brick",part="3003",color=2,min_corner=[768,70,0])["structuredContent"]["shared_commit"]["published"]
+        distant=helpers.Mcp(BIN/"ergo-mcp",directory/"distant.ergo.json",url,tokens["alice"],directory,env)
+        processes.append(distant)
+        distant_commit=distant.call("place_brick",part="3003",color=4,min_corner=[8192,8,0])["structuredContent"]["shared_commit"]
+        assert distant_commit["published"]
+        distant_assembly=distant_commit["assembly_id"]
         status,location=helpers.http(url+f"/api/shared-worlds/{head['id']}/assemblies/{assembly}/location")
         assert status==200 and location["assembly_id"]==assembly,location
         assert location["position_world"]==[9,13,1],location
@@ -159,7 +164,8 @@ with tempfile.TemporaryDirectory(prefix="ergo-common-") as directory:
             resident_requests=[];guest.on('request',lambda request:resident_requests.append(request.url))
             guest.locator(f'[data-assembly-id="{assembly}"]').click()
             expect(guest.locator('.status-message')).to_contain_text('Focused resident construction')
-            assert not any('/view?' in request or request.endswith('/location') for request in resident_requests),'Resident focus must reuse geometry without a region/location request'
+            assert not any('/view?' in request or request.endswith('/location') for request in resident_requests),(
+                'Resident focus must reuse geometry without a region/location request',resident_requests)
             selected=guest.locator(f'[data-assembly-id="{assembly}"]')
             expect(selected).to_have_attribute('title',re.compile(r'Alice Builder · \d{4}-\d{2}-\d{2}'))
             sort=guest.get_by_label('Sort constructions',exact=True)
@@ -198,12 +204,6 @@ with tempfile.TemporaryDirectory(prefix="ergo-common-") as directory:
             assert allowance.status==200 and allowance.json()['actor']=='alice'
             # Exercise scrolling pagination without creating fake accepted objects.
             actual=helpers.http(url+f"/api/shared-worlds/{head['id']}/nearby-assemblies?x=0&y=0&z=0")[1]
-            # Without an explicit residence claim, go through the safe location path.
-            def legacy_view(route):
-                response=route.fetch(url=route.request.url.replace('&format=cbor',''))
-                value=response.json();value.pop('fully_resident_assemblies',None)
-                route.fulfill(status=response.status,content_type='application/json',body=json.dumps(value))
-            page.route('**/view?*',legacy_view)
             copies=[{"id":f"{1000+i:064x}","name":f"Navigation fixture {i}"} for i in range(40)]
             def list_page(route):
                 following="after=" in route.request.url
@@ -215,12 +215,13 @@ with tempfile.TemporaryDirectory(prefix="ergo-common-") as directory:
             requested=[];page.on("request",lambda request:requested.append(request.url))
             page.goto(url+'/app',wait_until='domcontentloaded')
             expect(page.get_by_role('button',name='Sign out',exact=True)).to_be_visible(timeout=30000)
-            expect(page.locator(".construction-list .world-item")).to_have_count(32,timeout=30000)
+            real_count=len(actual['items'])
+            expect(page.locator(".construction-list .world-item")).to_have_count(real_count+30,timeout=30000)
             panel=page.locator(".construction-list")
             assert panel.evaluate("el=>el.scrollHeight>el.clientHeight && getComputedStyle(el).overflowY==='auto'")
             assert panel.evaluate("el=>el.clientHeight")==short_list_height,"List height must not grow with its item count"
             panel.evaluate("el=>el.scrollTop=el.scrollHeight")
-            expect(page.locator(".construction-list .world-item")).to_have_count(42,timeout=15000)
+            expect(page.locator(".construction-list .world-item")).to_have_count(real_count+40,timeout=15000)
             page.get_by_label('Sort constructions',exact=True).select_option('name')
             names=page.locator('.construction-list .world-item strong').all_text_contents()
             assert names==sorted(names,key=str.lower)
@@ -232,9 +233,12 @@ with tempfile.TemporaryDirectory(prefix="ergo-common-") as directory:
             page.get_by_role('button',name='Refresh nearby',exact=True).click()
             expect(page.locator(f'[data-assembly-id="{assembly}"]')).to_be_enabled()
             panel.evaluate("el=>el.scrollTop=0")
-            with page.expect_response(lambda response:'/view?' in response.url and 'status=true' not in response.url):
-                with page.expect_request('**/location'):
-                    page.locator(f'[data-assembly-id="{assembly}"]').click()
+            with page.expect_request(f'**/assemblies/{distant_assembly}/location'):
+                page.locator(f'[data-assembly-id="{distant_assembly}"]').click()
+            expect(page.locator(".status-message")).to_contain_text("Shared-world region loaded",timeout=30000)
+            expect(page.locator(".status-bar")).to_contain_text("1 brick")
+            with page.expect_request(f'**/assemblies/{assembly}/location'):
+                page.locator(f'[data-assembly-id="{assembly}"]').click()
             expect(page.locator('.loading-panel')).not_to_be_visible(timeout=30000)
             expect(page.locator(".status-message")).to_contain_text("Shared-world region loaded",timeout=30000)
             expect(page.locator(".status-bar")).to_contain_text("4 bricks")

@@ -225,16 +225,18 @@ def main():
                                 metadata_faults['remaining']-=1
                                 route.fulfill(status=503,json={'error':'Temporary catalogue unavailability'})
                             else:route.continue_()
-                        page.route('**/assemblies?*',flaky_list)
-                        page.get_by_role('button',name='Refresh list',exact=True).click()
-                        expect(page.locator('.construction-list-status')).to_contain_text('retrying automatically',timeout=5000)
-                        expect(page.locator(f'[data-assembly-id="{names[0]}"]')).to_be_visible()
-                        expect(page.get_by_role('alert')).to_be_hidden()
-                        expect(page.locator('.status-bar')).to_contain_text(re.compile(r'6,?000 bricks'))
-                        expect(page.locator('.construction-list-status')).to_be_hidden(timeout=15000)
-                        expect(page.get_by_role('button',name='Refresh list',exact=True)).to_be_enabled()
+                        page.route('**/nearby-assemblies?*',flaky_list)
+                        refresh=page.get_by_role('button',name='Refresh nearby',exact=True)
+                        with page.expect_response(lambda response:'/nearby-assemblies?' in response.url and response.ok,timeout=22000):
+                            refresh.click()
+                            expect(page.locator('.construction-list-status')).to_contain_text('retrying automatically',timeout=5000)
+                            expect(page.locator(f'[data-assembly-id="{names[0]}"]')).to_be_visible()
+                            expect(page.get_by_role('alert')).to_be_hidden()
+                            expect(page.locator('.status-bar')).to_contain_text(re.compile(r'6,?000 bricks'))
+                        expect(page.locator('.construction-list-status')).to_be_hidden()
+                        expect(refresh).to_be_enabled()
                         assert metadata_faults['requests']==3,metadata_faults
-                        page.unroute('**/assemblies?*',flaky_list)
+                        page.unroute('**/nearby-assemblies?*',flaky_list)
                         head_faults={'remaining':2}
                         def flaky_head(route):
                             path=__import__('urllib.parse',fromlist=['urlsplit']).urlsplit(route.request.url).path
