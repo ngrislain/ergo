@@ -44,6 +44,15 @@ pub(super) fn blob_links(bytes: &[u8]) -> ergo_transactions::Result<Vec<ContentI
         }
         return Ok(links);
     }
+    if let Some(summaries) = get("assembly_summaries") {
+        let mut links = Vec::new();
+        for (_, summary) in summaries.as_map().ok_or_else(|| {
+            ergo_transactions::Error::Encoding("Invalid construction summary page".into())
+        })? {
+            links.extend(blob_links(&canonical_cbor(summary)?)?);
+        }
+        return Ok(links);
+    }
     let mut links = Vec::new();
     let mut add = |v: Option<&Value>| -> ergo_transactions::Result<()> {
         if let Some(v) = v {

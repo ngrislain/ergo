@@ -5,6 +5,40 @@ pub const DEFAULT_EYE_HEIGHT: f64 = 4.0;
 pub const MIN_EYE_HEIGHT: f64 = 1.0;
 pub const MAX_EYE_HEIGHT: f64 = 32.0;
 
+/// Display-only gait in camera space, driven by distance actually walked.
+#[cfg(any(target_arch = "wasm32", test))]
+#[derive(Default)]
+pub(crate) struct WalkGait {
+    phase: f64,
+    strength: f64,
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+impl WalkGait {
+    pub fn advance(&mut self, distance: f64, dt: f64) {
+        if dt <= 0.0 {
+            return;
+        }
+        let speed = distance / dt;
+        let target = (speed / 8.0).clamp(0.0, 1.0);
+        self.strength += (target - self.strength) * (1.0 - (-dt * 12.0).exp());
+        if self.strength < 0.001 {
+            *self = Self::default();
+        } else {
+            let cadence = (speed / 16.0).min(1.6);
+            self.phase = (self.phase + std::f64::consts::TAU * cadence * dt)
+                .rem_euclid(std::f64::consts::TAU);
+        }
+    }
+
+    pub fn offset(&self) -> [f64; 2] {
+        [
+            0.065 * self.strength * self.phase.sin(),
+            0.12 * self.strength * (2.0 * self.phase).sin(),
+        ]
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum NavigationMode {
     #[default]
@@ -242,6 +276,25 @@ impl Navigation {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gait_oscillates_only_after_motion_and_settles_when_stopped() {
+        let mut gait = WalkGait::default();
+        gait.advance(0.0, 0.02);
+        assert_eq!(gait.offset(), [0.0; 2]);
+        let samples: Vec<_> = (0..60)
+            .map(|_| {
+                gait.advance(0.36, 0.02);
+                gait.offset()[1]
+            })
+            .collect();
+        assert!(samples.iter().any(|height| *height > 0.08));
+        assert!(samples.iter().any(|height| *height < -0.08));
+        for _ in 0..60 {
+            gait.advance(0.0, 0.02);
+        }
+        assert_eq!(gait.offset(), [0.0; 2]);
+    }
 
     #[test]
     fn opposing_controls_cancel_independently_of_input_order() {

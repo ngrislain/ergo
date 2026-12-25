@@ -553,7 +553,7 @@ impl SharedWorlds {
             });
         }
         ensure!(any, "No shared changes");
-        ws.flush_rules(&assemblies).await?;
+        ws.flush_rules(self, &assemblies).await?;
         ws.flush_bulk().await?;
         ws.reset_dependencies()?;
         seeds.extend(before);

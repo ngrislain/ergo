@@ -188,6 +188,86 @@ impl ObjectStore for InterruptedStore {
     }
 }
 
+#[tokio::test]
+async fn cold_construction_list_pages_the_index_without_reading_headers_or_members() {
+    let service = service();
+    let (head, first) = seeded(&service, scene(10.)).await;
+    let second = service
+        .import(
+            &head.id,
+            "alice",
+            ImportRequest {
+                base: head.revision,
+                scene: scene(500.),
+            },
+        )
+        .await
+        .unwrap();
+    let snap = service
+        .repo(&head.id)
+        .unwrap()
+        .checkout("main")
+        .await
+        .unwrap();
+    let mut canonical_payloads = Vec::new();
+    for assembly in [&first.assembly, &second.assembly] {
+        for path in [
+            paged::rule_path(assembly, 0),
+            paged::row(assembly, 1, 1),
+            paged::row(assembly, 1, 2),
+        ] {
+            canonical_payloads.push(snap.value_id(&path).await.unwrap().unwrap());
+        }
+    }
+    snap.close().await.unwrap();
+    let observed = Arc::new(InterruptedStore {
+        inner: service.store.backend.clone(),
+        interrupt: AtomicBool::new(false),
+        saved: Default::default(),
+        blocked: Default::default(),
+        gets: Default::default(),
+        stage: "",
+    });
+    let mut store = service.store.clone();
+    store.backend = observed.clone();
+    let cold = SharedWorlds::new(store).unwrap();
+    let (app, headers) = http(&cold);
+    let url = format!("/api/shared-worlds/{}/assemblies?limit=1", head.id);
+    let response = request(&app, &headers, "GET", &url, None).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["x-ergo-metadata-cache"], "miss");
+    let first_page: serde_json::Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 16384).await.unwrap()).unwrap();
+    let [first, second] = if first.assembly < second.assembly {
+        [first.assembly, second.assembly]
+    } else {
+        [second.assembly, first.assembly]
+    };
+    assert_eq!(first_page["items"][0]["id"], first.as_str());
+    let cursor = entity_path(4, &first).to_string();
+    assert_eq!(first_page["next"], cursor);
+    let (status, second_page) = json(
+        &app,
+        "GET",
+        &format!("{url}&after={cursor}"),
+        &headers,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{second_page}");
+    assert_eq!(second_page["items"][0]["id"], second.as_str());
+    assert_eq!(second_page["items"][0]["piece_count"], 2);
+    assert!(second_page["next"].is_null());
+    for path in observed.gets.lock().unwrap().iter() {
+        assert!(
+            !canonical_payloads
+                .iter()
+                .any(|id| path.ends_with(id.as_str())),
+            "{path}"
+        );
+    }
+}
+
 async fn exercise_restart(stage: &'static str) {
     let original = service();
     let mut demo = ergo_world::demo::Demo::new();

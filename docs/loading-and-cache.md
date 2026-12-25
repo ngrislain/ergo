@@ -51,7 +51,7 @@ continues to detect accepted changes.
 
 `GET /api/shared-worlds/{id}/view?...&format=cbor` returns a typed
 `application/cbor` response; omitted/`json` format retains JSON compatibility.
-The browser requests CBOR and can fall back to JSON during a rolling deployment.
+The browser requests CBOR. Explicit JSON callers use the same accepted view.
 Gzip is negotiated through `Accept-Encoding`; explicit `gzip;q=0` disables the
 precompressed response. Both representations describe the same accepted scene.
 
@@ -128,6 +128,10 @@ root only for newly packed cells. See the [whole-world runbook](storage-operatio
 This reduces small storage requests rather than merely increasing concurrency.
 It accelerates browser spatial reads; native authoring dependency discovery still
 uses the canonical contact/rule indexes and is a separate cost.
+For explicit client-selected cells, the [spatial index](persistence-indexing.md#construction-lookup-and-cell-freshness)
+returns packed-subtree versions before geometry is fetched. The certification
+cell reader uses the birth IDs in unpacked spatial keys directly; reading poses
+does not require fetching separate bounding-box payloads.
 
 ### Measured whole-world backfill
 
@@ -412,29 +416,23 @@ Assembly pages and location hints return weak ETags and `private, no-cache`.
 Authorization precedes every 304 or 4 MiB process-local metadata-LRU hit. Page keys
 include world, accepted revision, cursor and limit; locations include assembly and
 revision. There is no periodic catalogue invalidation for an unchanged snapshot.
-Creation-v2 author labels remain frozen creation metadata. Legacy profile-name
-fallbacks are best-effort labels captured when that snapshot's page is built;
-they can refresh on a new accepted revision or an uncached rebuild, not every minute.
-Membership/geometry changes invalidate immediately through the accepted revision.
-Cold page rows use bounded ordered parallel reads rather than serial per-model
-S3 walks. Live membership is still probed even when a summary count exists, since
-individual deletions can leave a rule header behind.
-Logical-depth catalogue paging also uses bounded immutable-node lookahead. Legacy
-rows without `piece_count` return an unknown size (`—` in the viewer), rather than
-walking up to 5,000 member keys just to populate a navigation label. A normal
-assembly edit records a size summary. Legacy current-profile names are fetched
-once per distinct actor within a page request, not once per construction.
+Cold catalogue pages read packed summaries directly from the accepted
+construction index under `/3/4/1`. A small catalogue fits in one payload GET.
+Larger catalogues use ordered ID-prefix pages, so listing a page requires no
+per-assembly payload, rule, birth or user-profile fetches. Membership/name
+changes update the corresponding page in the publication transaction. The
+[operator backfill](storage-operations.md#construction-index-backfill) counts
+existing membership keys, recovers creation attribution and packs the directory.
+Every accepted revision still revalidates the response.
 
-The API also persists catalogue JSON in sixteen hash-selected discardable object
-slots per world. Each page is at most 512 KiB and its JSON envelope at most
-1,052,672 bytes; slot collisions merely miss. Loads verify format, ETag, accepted
-revision, body revision and checksum after authorization. Optional cache reads
-are bounded to 750 ms and writes to one second; malformed, oversized or unavailable
-cache data falls back to ordinary discovery. Current revision checks never trust
-an older slot. This survives process restarts without retaining one object for
-every historical revision/query; a genuinely uncached page still needs its first
-index traversal and becomes reusable after successful persistence.
-`X-Ergo-Metadata-Cache` distinguishes `miss`, `memory`, `persistent` and `revalidated`.
+The workbench opens the nearest occupied-cell batch from the packed spatial
+index as soon as configuration arrives, while the part library loads. Later
+pages continue at the same accepted revision. The browser deduplicates
+multi-cell constructions and sorts the closest 100 by name or date on demand.
+Global search filters the packed catalogue.
+
+`X-Ergo-Metadata-Cache` reports `miss`, `memory` or `revalidated`. The packed
+construction index replaces the S3 cache of rendered catalogue responses.
 
 The browser starts list loading as soon as configuration is available, in parallel
 with account/head setup, and retains verified list/location bytes in IndexedDB.
@@ -536,8 +534,9 @@ successfully decoded and partitioned full response replaces it.
 The MCP HTTP client gives complete construction GETs (`view`, `download`,
 `export`) and workspace PATCHes one hour by default. Workspace manifest and
 page reads use the ordinary five-minute default. An explicit
-`ERGO_MCP_HTTP_TIMEOUT_SECONDS` overrides both defaults. The outer tool deadline
-is one hour; the host should allow 3,900,000 ms (65 minutes).
+`ERGO_MCP_HTTP_TIMEOUT_SECONDS` overrides both defaults. See the
+[MCP timeout settings](local-construction-mcp.md#publication-and-recovery)
+for the separate tool and host deadlines.
 Basic-library background warming also has a one-hour deadline. Hosting-proxy request limits are separate:
 the client deadline does not alter them; exceptionally cold deployments can still
 need the operator warm-up below.
@@ -649,7 +648,7 @@ the first cold browser load still took 87.557 seconds; a subsequent different
 page-limit cache miss took 916 ms. This motivated revision-only catalogue keys
 and persistent catalogue packets, rather than treating retries as a speed fix.
 
-For v0.5.14, building the uncached catalogue through a production-backed loopback
+Before the packed catalogue index, building an uncached v0.5.14 list through a production-backed loopback
 worker took 304.443 seconds. After that worker was restarted with empty process
 caches, the same 30-item page loaded from its verified persistent packet in
 869 ms. The newly deployed public API's first catalogue request reported

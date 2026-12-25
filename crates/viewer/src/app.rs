@@ -1,12 +1,8 @@
 use crate::location::CameraLocation;
 use anyhow::Context;
 use ergo_client::{
-    navigation::{
-        Control, DEFAULT_EYE_HEIGHT, MAX_EYE_HEIGHT, MIN_EYE_HEIGHT, NavigationInput,
-        NavigationMode, NavigationStatus,
-    },
+    navigation::{Control, NavigationInput, NavigationMode, NavigationStatus},
     renderer::Renderer,
-    walking::{JUMP_HEIGHT, STEP_HEIGHT},
 };
 use ergo_world::{
     Block, BlockCoord, Brick, JointKind, JointSpec, WorldExport, WorldManifest, catalog,
@@ -88,13 +84,35 @@ fn legacy_view_radius() -> u8 {
 }
 
 #[derive(Clone, Copy)]
+enum Language {
+    English,
+    French,
+    Spanish,
+}
+impl Language {
+    fn text(self, en: &'static str, fr: &'static str, es: &'static str) -> &'static str {
+        match self {
+            Self::English => en,
+            Self::French => fr,
+            Self::Spanish => es,
+        }
+    }
+    fn code(self) -> &'static str {
+        self.text("en", "fr", "es")
+    }
+}
+
+#[derive(Clone, Copy)]
 struct Ui {
     common_world: RwSignal<Option<String>>,
     common_assemblies: RwSignal<Vec<common::Assembly>>,
+    common_area: RwSignal<Option<[i64; 3]>>,
+    common_query: RwSignal<String>,
+    common_revision: RwSignal<Option<String>>,
     common_more: RwSignal<Option<String>>,
     common_loading: RwSignal<bool>,
+    geometry_ready: RwSignal<bool>,
     focused_assembly: RwSignal<Option<String>>,
-    editing_shared: RwSignal<bool>,
     worlds: RwSignal<Vec<WorldManifest>>,
     current: RwSignal<Option<WorldManifest>>,
     selected: RwSignal<Option<Brick>>,
@@ -104,11 +122,7 @@ struct Ui {
     message: RwSignal<String>,
     error: RwSignal<Option<String>>,
     count: RwSignal<usize>,
-    blocks: RwSignal<usize>,
-    gpu: RwSignal<usize>,
     draws: RwSignal<usize>,
-    nodes: RwSignal<usize>,
-    fps: RwSignal<u32>,
     playing: RwSignal<bool>,
     stats: RwSignal<SimulationStats>,
     dirty: RwSignal<bool>,
@@ -122,15 +136,16 @@ struct Ui {
     google: RwSignal<bool>,
     signed_in: RwSignal<bool>,
     signing_out: RwSignal<bool>,
-    storage: RwSignal<String>,
-    ground_status: RwSignal<String>,
     ground_attribution: RwSignal<Option<(String, String)>>,
-    fog: RwSignal<f64>,
     render_quality: RwSignal<String>,
+    fog_distance: RwSignal<f64>,
     authoring_groups: RwSignal<Vec<ergo_world::groups::Group>>,
     group_selection: RwSignal<Vec<u32>>,
     navigation: RwSignal<NavigationStatus>,
     camera_location: RwSignal<Option<CameraLocation>>,
+    building_location: RwSignal<Option<CameraLocation>>,
+    through_walls: RwSignal<bool>,
+    language: RwSignal<Language>,
     north_angle: RwSignal<f64>,
     fullscreen: RwSignal<bool>,
     shared_locations: RwSignal<Vec<SharedLocation>>,
@@ -138,58 +153,17 @@ struct Ui {
 }
 
 impl Ui {
-    fn scene_label(self) -> &'static str {
-        if self.common_world.get().is_some() {
-            if self.dirty.get() {
-                "Pending shared edit"
-            } else if self.editing_shared.get() {
-                "Saved in Ergo Sandbox"
-            } else {
-                "Ergo Sandbox"
-            }
-        } else if self.dirty.get() {
-            "Working copy"
-        } else if self.current.get().is_some_and(|w| w.owner == "examples") {
-            "Fixture example"
-        } else if self.current.get().is_some_and(|w| w.owner == "shared") {
-            "Shared world view"
-        } else {
-            "Validated snapshot"
-        }
-    }
-    fn construction_details(self) -> String {
-        self.current
-            .get()
-            .map(|w| {
-                if w.id == "draft" {
-                    if self.common_world.get().is_some() {
-                        if self.dirty.get() {
-                            "Preview — awaiting shared acceptance".into()
-                        } else {
-                            "Shared construction".into()
-                        }
-                    } else {
-                        "Workspace draft".into()
-                    }
-                } else {
-                    format!(
-                        "{} bricks in {} spatial block{}",
-                        number(w.brick_count),
-                        w.blocks.len(),
-                        if w.blocks.len() == 1 { "" } else { "s" }
-                    )
-                }
-            })
-            .unwrap_or_default()
-    }
     fn new() -> Self {
         Self {
             common_world: RwSignal::new(None),
             common_assemblies: RwSignal::new(Vec::new()),
+            common_area: RwSignal::new(None),
+            common_query: RwSignal::new(String::new()),
+            common_revision: RwSignal::new(None),
             common_more: RwSignal::new(None),
             common_loading: RwSignal::new(false),
+            geometry_ready: RwSignal::new(false),
             focused_assembly: RwSignal::new(None),
-            editing_shared: RwSignal::new(false),
             worlds: RwSignal::new(Vec::new()),
             current: RwSignal::new(None),
             selected: RwSignal::new(None),
@@ -198,11 +172,7 @@ impl Ui {
             message: RwSignal::new("Opening your workbench…".into()),
             error: RwSignal::new(None),
             count: RwSignal::new(0),
-            blocks: RwSignal::new(0),
-            gpu: RwSignal::new(0),
             draws: RwSignal::new(0),
-            nodes: RwSignal::new(0),
-            fps: RwSignal::new(0),
             playing: RwSignal::new(false),
             stats: RwSignal::new(SimulationStats::default()),
             dirty: RwSignal::new(false),
@@ -216,15 +186,16 @@ impl Ui {
             google: RwSignal::new(false),
             signed_in: RwSignal::new(false),
             signing_out: RwSignal::new(false),
-            storage: RwSignal::new("Connecting".into()),
-            ground_status: RwSignal::new("Ground: loading map colors".into()),
             ground_attribution: RwSignal::new(None),
-            fog: RwSignal::new(2200.0),
             render_quality: RwSignal::new("auto".into()),
+            fog_distance: RwSignal::new(2200.),
             authoring_groups: RwSignal::new(Vec::new()),
             group_selection: RwSignal::new(Vec::new()),
             navigation: RwSignal::new(NavigationStatus::default()),
             camera_location: RwSignal::new(None),
+            building_location: RwSignal::new(None),
+            through_walls: RwSignal::new(false),
+            language: RwSignal::new(Language::English),
             north_angle: RwSignal::new(0.),
             fullscreen: RwSignal::new(false),
             shared_locations: RwSignal::new(Vec::new()),
@@ -712,6 +683,7 @@ async fn json<T: serde::de::DeserializeOwned>(url: &str) -> anyhow::Result<T> {
 async fn json_once<T: serde::de::DeserializeOwned>(url: &str) -> anyhow::Result<T> {
     let deadline = ReadDeadline::new(15_000)?;
     let cacheable = url.contains("/assemblies?")
+        || url.contains("/nearby-assemblies?")
         || url.contains("/assemblies/") && url.ends_with("/location")
         || url.starts_with("/api/parts/")
         || url.starts_with("/api/ground/");
@@ -860,7 +832,6 @@ fn open_shared(handle: Handle, location: SharedLocation) {
         c.common_binding = None;
         c.common_attempt = None;
         c.common_fenced = false;
-        c.ui.editing_shared.set(false);
         c.generation += 1;
         c.navigation_request += 1;
         if let Some(controller) = c.region_abort.take() {
@@ -1097,17 +1068,7 @@ fn request_shared_region(handle: Handle, id: String, coord: [i64; 3], fit_view: 
                 }
                 return Ok(region);
             } else {
-                // Rolling-deployment compatibility with the previous JSON route.
-                let text = response.text().await?;
-                region_loading_stage(
-                    handle,
-                    generation,
-                    request_id,
-                    "Decoding construction",
-                    "Reading brick geometry…",
-                );
-                gloo_timers::future::TimeoutFuture::new(16).await;
-                return Ok(serde_json::from_str(&text)?);
+                anyhow::bail!("Expected a CBOR construction response");
             }
           }
         }
@@ -1580,7 +1541,6 @@ fn open_draft(handle: Handle, scene: WorldExport) -> anyhow::Result<()> {
         c.common_binding = None;
         c.common_attempt = None;
         c.common_fenced = false;
-        c.ui.editing_shared.set(false);
         c.generation += 1;
         c.shared = None;
         c.ui.loading.set(None);
@@ -1895,15 +1855,6 @@ fn pump_ground(handle: Handle) {
                 let block = result.unwrap_or_else(|e| {
                     ergo_world::terrain::GroundBlock::fallback(x, north, e.to_string())
                 });
-                if let Some(reason) = &block.fallback_reason {
-                    c.ui.ground_status
-                        .set(format!("Ground: palette fallback ({reason})"));
-                } else {
-                    c.ui.ground_status.set(format!(
-                        "Ground: {} · standard LEGO stud colours",
-                        block.source
-                    ));
-                }
                 if let Some(url) = &block.attribution_url {
                     c.ui.ground_attribution
                         .set(Some((block.attribution.clone(), url.clone())));
@@ -1962,14 +1913,18 @@ pub fn App() -> impl IntoView {
             }
         }
         let mut last = js_sys::Date::now();
-        let mut frames = 0;
         let mut measured = last;
+        let reduced_motion = web_sys::window().and_then(|window| {
+            window
+                .match_media("(prefers-reduced-motion: reduce)")
+                .ok()
+                .flatten()
+        });
         let mut ticks = 0;
         gloo_timers::callback::Interval::new(16, move || {
             let now = js_sys::Date::now();
             let delta = ((now - last) / 1000.0).clamp(0.0, 0.1);
             last = now;
-            frames += 1;
             ticks += 1;
             with_client(handle, |c| {
                 if c.playing {
@@ -1998,13 +1953,21 @@ pub fn App() -> impl IntoView {
                     let loaded = &c.blocks;
                     let shared_view = c.shared.as_ref().map(|s| (s.coord, s.radius));
                     if c.region_preview.is_none() {
-                        r.navigate(input, delta, &|cell| {
-                            if let Some((centre, radius)) = shared_view {
-                                !crate::residency::contains(centre, radius, cell)
-                            } else {
-                                known.contains(&cell) && !loaded.contains_key(&cell)
-                            }
-                        });
+                        let animate_steps =
+                            !reduced_motion.as_ref().is_some_and(|query| query.matches());
+                        r.navigate(
+                            input,
+                            delta,
+                            ui.through_walls.get_untracked(),
+                            animate_steps,
+                            &|cell| {
+                                if let Some((centre, radius)) = shared_view {
+                                    !crate::residency::contains(centre, radius, cell)
+                                } else {
+                                    known.contains(&cell) && !loaded.contains_key(&cell)
+                                }
+                            },
+                        );
                     }
                     r.render();
                     let status = r.navigation.status();
@@ -2019,6 +1982,9 @@ pub fn App() -> impl IntoView {
                             "data-ground-studs",
                             &r.ground_stud_instances.to_string(),
                         );
+                        let _ = r
+                            .canvas
+                            .set_attribute("data-fog-distance", &r.fog_distance.to_string());
                         let _ = r.canvas.set_attribute(
                             "data-camera-position",
                             &serde_json::to_string(&ergo_world::coordinates::public(r.eye()))
@@ -2039,13 +2005,26 @@ pub fn App() -> impl IntoView {
                         if ui.camera_location.get_untracked() != Some(location) {
                             ui.camera_location.set(Some(location));
                         }
+                        let building = ui
+                            .focused_assembly
+                            .get_untracked()
+                            .and_then(|assembly| {
+                                let shared = c.shared.as_ref()?;
+                                r.bricks
+                                    .iter()
+                                    .find(|brick| {
+                                        shared.assemblies.get(&brick.id) == Some(&assembly)
+                                    })
+                                    .map(|brick| brick.position)
+                            })
+                            .map(|position| CameraLocation::new(geo, position));
+                        if ui.building_location.get_untracked() != building {
+                            ui.building_location.set(building);
+                        }
                         ui.count.set(r.bricks.len());
-                        ui.blocks.set(c.blocks.len());
-                        ui.gpu.set(r.gpu_bytes);
                         ui.draws.set(r.draw_calls);
-                        ui.nodes.set(r.tree.node_count());
-                        if ui.fog.get_untracked() != r.fog_distance {
-                            ui.fog.set(r.fog_distance);
+                        if ui.fog_distance.get_untracked() != r.fog_distance {
+                            ui.fog_distance.set(r.fog_distance);
                         }
                         if ui.navigation.get_untracked() != status {
                             ui.navigation.set(status);
@@ -2066,9 +2045,6 @@ pub fn App() -> impl IntoView {
                     loading.tick(now);
                     ui.loading.set(Some(loading));
                 }
-                ui.fps
-                    .set((frames as f64 * 1000.0 / (now - measured)) as u32);
-                frames = 0;
                 measured = now;
             }
         })
@@ -2079,7 +2055,6 @@ pub fn App() -> impl IntoView {
                 part_library: String,
                 #[serde(default)]
                 common_world: Option<String>,
-                storage: String,
                 geo: ergo_world::GeoReference,
                 #[serde(default)]
                 ground_provider: Option<String>,
@@ -2100,6 +2075,11 @@ pub fn App() -> impl IntoView {
                 }
             });
             if let Ok(config) = json::<Config>("/api/config").await {
+                ui.common_world.set(config.common_world.clone());
+                if config.common_world.is_some() {
+                    ui.navigating.set(true);
+                    common::refresh(handle);
+                }
                 // Every part lookup needs the verified library installed first.
                 let installed = match crate::read_cache::part_library(&config.part_library).await {
                     Some(bytes) => ergo_world::part_library::install_json(&bytes),
@@ -2109,17 +2089,12 @@ pub fn App() -> impl IntoView {
                     ui.fail(error);
                     return;
                 }
-                ui.common_world.set(config.common_world);
-                ui.storage.set(config.storage);
+                ui.geometry_ready.set(true);
                 with_client(handle, |c| {
                     c.default_geo = config.geo;
                     c.ground_provider = config.ground_provider;
                     c.ground_revision = config.ground_revision;
                 });
-                if ui.common_world.get_untracked().is_some() {
-                    ui.navigating.set(true);
-                    common::refresh(handle);
-                }
             }
             if let Some(common) = ui.common_world.get_untracked() {
                 let query = web_sys::window()
@@ -2224,15 +2199,27 @@ pub fn App() -> impl IntoView {
         });
     });
     view! {
-        <header class="app-header">
-            <a class="brand" href="https://www.ergosandbox.com/" aria-label="Ergo home"><img src="/favicon.svg" alt="" width="38" height="38"/>"ergo"<span class="brand-description">"A world, brick by brick."</span></a>
-            <div class="header-actions"><span class="account-name">{move ||ui.user.get()}</span><Show when=move ||ui.google.get()&&!ui.signed_in.get()><a class="button quiet" href="/auth/google">"Sign in with Google"</a></Show><Show when=move ||ui.google.get()&&ui.signed_in.get()><button class="button quiet sign-out" disabled=move ||ui.signing_out.get() aria-busy=move ||ui.signing_out.get().to_string() on:click=move |_|logout(ui)>{move ||if ui.signing_out.get(){"Signing out…"}else{"Sign out"}}</button></Show><button class="icon-button agent-handoff" title="Edit here with an agent" aria-label="Edit here with an agent" disabled=move ||ui.busy.get() on:click=move |_|common::agent_handoff(handle)>"⌘"</button><button class="button primary" disabled=move ||ui.signing_out.get()||ui.busy.get() on:click=move |_|show_dialog("import-dialog")>"＋ Import construction"</button></div>
+        <header class="app-header map-header" lang=move ||ui.language.get().code()>
+            <a class="brand" href="https://www.ergosandbox.com/" aria-label="Ergo"><img src="/favicon.svg" alt="" width="32" height="32"/>"ergo"</a>
+            <div class="header-actions">
+                <select class="map-language" aria-label=move ||ui.language.get().text("Language", "Langue", "Idioma")
+                    on:change=move |event|ui.language.set(match event_target_value(&event).as_str(){
+                        "fr"=>Language::French, "es"=>Language::Spanish, _=>Language::English
+                    })><option value="en">"English"</option><option value="fr">"Français"</option><option value="es">"Español"</option></select>
+                <Show when=move ||ui.google.get()&&!ui.signed_in.get()><a class="button map-action" href="/auth/google">{move ||ui.language.get().text("Sign in", "Connexion", "Iniciar sesión")}</a></Show>
+                <Show when=move ||ui.google.get()&&ui.signed_in.get()><button class="button map-action sign-out" title=move ||ui.user.get() disabled=move ||ui.signing_out.get() aria-busy=move ||ui.signing_out.get().to_string() on:click=move |_|logout(ui)>{move ||ui.language.get().text("Sign out", "Déconnexion", "Cerrar sesión")}</button></Show>
+                <button class="button map-action" on:click=move |_|common::agent_handoff(handle)>{move ||ui.language.get().text("Install MCP", "Installer MCP", "Instalar MCP")}</button>
+            </div>
         </header>
-        <main class="workbench">
-            <aside class="left-dock"><ConstructionBrowser/><div class="dock-bottom"><span class="storage-dot"></span>{move ||ui.storage.get()}<p>"Standard parts · native Ergo models"</p></div></aside>
+        <main class="workbench map-workbench" lang=move ||ui.language.get().code()>
+            <aside class="left-dock map-panel"><ConstructionBrowser/></aside>
             <section id="world-viewport" class="viewport-area" class:is-fullscreen=move ||ui.fullscreen.get() aria-label="3D construction workbench">
-                <div class="scene-heading"><div><LiveLocation/><h1>{move ||ui.current.get().map(|w|w.name).unwrap_or_else(||"Your next construction".into())}</h1><p>{move ||ui.construction_details()}</p><NavigationModes mobile=true/><span class="canvas-focus-status">"Keyboard navigation active"</span></div><span class="snapshot-badge" class:draft=move ||ui.dirty.get()>{move ||ui.scene_label()}</span></div>
-                <canvas node_ref=canvas id="world-canvas" tabindex="0" aria-label=move ||format!("3D brick construction. {} navigation. Drag to look; focus canvas for keyboard controls.",ui.navigation.get().mode.name())
+                <Show when=move ||ui.fullscreen.get()><div class="fullscreen-navigation"><NavigationModes/></div></Show>
+                <canvas node_ref=canvas id="world-canvas" tabindex="0"
+                    data-world-name=move ||ui.current.get().map(|world|world.name)
+                    data-world-source=move ||ui.current.get().map(|world|world.owner)
+                    data-dirty=move ||ui.dirty.get().to_string()
+                    aria-label=move ||format!("3D brick construction. {} navigation. Drag to look; focus canvas for keyboard controls.",ui.navigation.get().mode.name())
                     on:contextmenu=move |e|e.prevent_default()
                     on:pointerdown=move |e|with_client(handle,|c|{let x=e.client_x() as f64;let y=e.client_y() as f64;c.pointer=Some((x,y,x,y,e.button(),e.shift_key()));if let Some(r)=&c.renderer{let _=r.canvas.set_pointer_capture(e.pointer_id());}})
                     on:pointermove=move |e|with_client(handle,|c|{if let Some((sx,sy,lx,ly,button,shift))=c.pointer {let x=e.client_x() as f64;let y=e.client_y() as f64;if let Some(r)=&mut c.renderer {if (button==2||shift)&&r.navigation.mode()==NavigationMode::Orbit{r.pan(x-lx,y-ly);}else{r.orbit(x-lx,y-ly);}}c.pointer=Some((sx,sy,x,y,button,shift));}})
@@ -2247,22 +2234,51 @@ pub fn App() -> impl IntoView {
                     on:keyup=move |e|{if let Some(control)=Control::from_key(&e.key()){navigation_control(handle,control,false);}}
                     on:blur=move |_|with_client(handle,|c|c.navigation_controls.clear())
                 ></canvas>
-                <div class="view-tools"><button title="Fit construction (F)" aria-label="Fit construction" on:click=move |_|fit(handle)>"⊡"</button><button title="Zoom in / faster" aria-label="Zoom in" on:click=move |_|with_client(handle,|c|{if let Some(r)=&mut c.renderer{r.zoom(-180.0);}})>"＋"</button><button title="Zoom out / slower" aria-label="Zoom out" on:click=move |_|with_client(handle,|c|{if let Some(r)=&mut c.renderer{r.zoom(180.0);}})>"−"</button><button title="Top view" aria-label="Top view" on:click=move |_|with_client(handle,|c|{if let Some(r)=&mut c.renderer{r.set_navigation(NavigationMode::Orbit);r.pitch=1.55;r.changed();}})>"⌑"</button><button title="Full screen (Shift+F; Esc to exit)" aria-label=move ||if ui.fullscreen.get(){"Exit full screen"}else{"Enter full screen"} aria-pressed=move ||ui.fullscreen.get().to_string() on:click=move |_|toggle_fullscreen(ui)>"⛶"</button></div>
+                <button class="fullscreen-toggle" title="Shift+F · Esc" aria-pressed=move ||ui.fullscreen.get().to_string()
+                    on:click=move |_|toggle_fullscreen(ui)><span aria-hidden="true">"⛶"</span>
+                    {move ||if ui.fullscreen.get() {ui.language.get().text("Exit full screen","Quitter le plein écran","Salir de pantalla completa")}
+                    else {ui.language.get().text("Full screen","Plein écran","Pantalla completa")}}
+                </button>
                 <Show when=move ||ui.navigation.get().mode!=NavigationMode::Orbit><MovementPad/></Show>
                 <div class="viewport-status-stack">
                 <div class="north-marker" role="img" aria-label="Geographic north relative to camera heading"><div class="north-pointer" data-angle=move ||ui.north_angle.get().to_string() style:transform=move ||format!("rotate({}deg)",ui.north_angle.get())><span>"N"</span><svg viewBox="0 0 40 40" aria-hidden="true"><path d="M20 3 L29 33 L20 27 L11 33 Z" fill="#334b61"/><path d="M20 3 L20 27 L11 33 Z" fill="#8c9faf"/></svg></div></div>
-                <button class="nearest-construction" title="Go to nearest construction (N)" aria-label="Nearest construction" on:click=move |_|nearest_construction(handle)>"⌖ Nearest construction"</button>
-                <div class="map-attribution" title=move ||ui.ground_status.get()><Show when=move ||ui.ground_attribution.get().is_some() fallback=move ||view!{<span>"Ground: palette fallback"</span>}><a target="_blank" rel="noopener noreferrer" href=move ||ui.ground_attribution.get().map(|(_,url)|url).unwrap_or_default()>{move ||ui.ground_attribution.get().map(|(label,_)|label).unwrap_or_default()}</a></Show></div>
-                <span class="render-badge">"WebGL2"<b>{move ||format!("{} fps",ui.fps.get())}</b></span>
+                <Show when=move ||ui.ground_attribution.get().is_some()><div class="map-attribution"><a target="_blank" rel="noopener noreferrer" href=move ||ui.ground_attribution.get().map(|(_,url)|url).unwrap_or_default()>{move ||ui.ground_attribution.get().map(|(label,_)|label).unwrap_or_default()}</a></div></Show>
                 </div>
-                <div class="viewport-footer"><span>{move ||ui.navigation.get().mode.instructions()}</span></div>
                 {loading_indicator(ui)}
                 <Show when=move ||ui.fullscreen.get()><ErrorToast/></Show>
             </section>
-            <aside class="right-dock"><BrickInspector/><Show when=move ||ui.current.get().is_some_and(|w|w.owner=="shared") fallback=move ||view!{<SimulationControls/>}><div class="dock-section"><h2>"Shared-world navigation"</h2><p class="subtle compact">"This is a bounded spatial view. Edit complete constructions through MCP or the API; the server checks permissions, edit allowance, and measured physics."</p><a class="button full quiet" href="/login#connect">"Edit with MCP / API"</a></div></Show></aside>
         </main>
-        <footer class="status-bar"><span class="status-message" role="status">{move ||ui.message.get()}</span><span>{move ||format!("{} blocks · {} bricks · {} draw calls · {:.1} MB GPU",ui.blocks.get(),number(ui.count.get()),ui.draws.get(),ui.gpu.get() as f64/1e6)}</span></footer>
+        <footer class="status-bar map-visually-hidden">
+            <span class="status-message" role="status">{move ||ui.message.get()}</span>
+            <span aria-hidden="true">{move ||format!("{} bricks · {} draw calls",number(ui.count.get()),ui.draws.get())}</span>
+        </footer>
         <Show when=move ||!ui.fullscreen.get()><ErrorToast/></Show>
+        <dialog id="local-tools" class="modal"><div class="modal-heading"><h2>"Workspace tools"</h2><button class="icon-button" aria-label="Close" on:click=move |_|close_dialog("local-tools")>"×"</button></div>
+            <label>"Viewing distance (fog)"
+                <input type="range" min="200" max="4096" step="1"
+                    prop:value=move ||ui.fog_distance.get().to_string()
+                    on:input=move |event|with_client(handle,|c|{
+                        if let Some(renderer)=&mut c.renderer
+                            && let Ok(distance)=event_target_value(&event).parse::<f64>()
+                        {
+                            renderer.fog_distance=distance;
+                            renderer.distance=renderer.distance.min(distance*0.9);
+                            renderer.changed();
+                            ui.fog_distance.set(distance);
+                        }
+                    })/>
+            </label>
+            <Show when=move ||ui.navigation.get().mode==NavigationMode::Walk>
+                <label>"Eye height"<input id="eye-height" type="number"
+                    min=ergo_client::navigation::MIN_EYE_HEIGHT max=ergo_client::navigation::MAX_EYE_HEIGHT step="0.5"
+                    prop:value=move ||ui.navigation.get().eye_height.to_string()
+                    on:input=move |e|with_client(handle,|c|{if let Some(r)=&mut c.renderer&&let Ok(height)=event_target_value(&e).parse(){r.set_eye_height(height);}})/></label>
+            </Show>
+            <Show when=move ||ui.current.get().is_none_or(|world|world.owner!="shared")>
+                <button class="text-button" on:click=move |_|{close_dialog("local-tools");show_dialog("import-dialog");}>"Import construction"</button>
+                <BrickInspector/><SimulationControls/>
+            </Show>
+        </dialog>
         <ImportDialog/><LocationDialog/><ConstraintDialog/><SolidityDialog/><GroupsDialog/>
     }
 }
@@ -2271,25 +2287,49 @@ pub fn App() -> impl IntoView {
 fn LiveLocation() -> impl IntoView {
     let ui = expect_context::<Ui>();
     view! {
-        <div class="camera-location" aria-label="Current camera position">
-            <p class="camera-gps"><span>"Camera GPS"</span><strong
+        <div class="map-gps" aria-label="GPS">
+            <p><span>{move ||ui.language.get().text("Camera","Caméra","Cámara")}</span><strong
                 data-latitude=move ||ui.camera_location.get().map(|p|p.gps[0].to_string())
                 data-longitude=move ||ui.camera_location.get().map(|p|p.gps[1].to_string())
-            >{move ||ui.camera_location.get().map(|p|p.gps_label()).unwrap_or_else(||"Locating view…".into())}</strong></p>
-            <p class="camera-cell"><span>"Cell "<b>{move ||ui.camera_location.get().map(|p|p.cell_label()).unwrap_or_default()}</b></span><span title="Height in construction units, not GPS altitude">{move ||ui.camera_location.get().map(|p|format!("Height Z {:.1}",p.position[2])).unwrap_or_default()}</span></p>
+                title=move ||ui.camera_location.get().map(|p|format!("{} · Z {:.1}",p.cell_label(),p.position[2])).unwrap_or_default()
+            >{move ||ui.camera_location.get().map(|p|p.gps_label()).unwrap_or_else(||"—".into())}</strong></p>
+            <p><span>{move ||ui.language.get().text("Building","Construction","Construcción")}</span>
+                <strong>{move ||ui.building_location.get().map(|p|p.gps_label()).unwrap_or_else(||"—".into())}</strong>
+            </p>
         </div>
     }
 }
 
 #[component]
-fn NavigationModes(#[prop(optional)] mobile: bool) -> impl IntoView {
+fn NavigationModes() -> impl IntoView {
     let ui = expect_context::<Ui>();
     let handle = expect_context::<Handle>();
     view! {
-        <div class=if mobile {"mobile-navigation"} else {"navigation-modes"} role="group" aria-label=if mobile {"Mobile navigation mode"} else {"Navigation mode"}>
-            {NavigationMode::ALL.into_iter().map(|mode| view! {
-                <button class:active=move ||ui.navigation.get().mode==mode aria-pressed=move ||(ui.navigation.get().mode==mode).to_string() on:click=move |_|navigation_mode(handle,mode)>{mode.label()}</button>
+        <div class="map-modes" role="group" aria-label=move ||ui.language.get().text("Movement mode","Mode de déplacement","Modo de movimiento")>
+            {NavigationMode::ALL.into_iter().map(|mode| {
+                let label = move || match mode {
+                    NavigationMode::Orbit => ui.language.get().text("Orbit","Orbite","Órbita"),
+                    NavigationMode::Walk => ui.language.get().text("Walk","Marche","Caminar"),
+                    NavigationMode::Fly => ui.language.get().text("Fly","Vol","Volar"),
+                };
+                let icon = match mode {
+                    NavigationMode::Orbit => "M20 8a8 8 0 1 0 0 8M20 3v5h-5m-4 4h2",
+                    NavigationMode::Walk => "M13 4h.01M7 12l3-4 4 1 2 4h3M10 9l-2 7-4 4m5-5 5 5",
+                    NavigationMode::Fly => "M3 12l18-8-7 17-3-8z",
+                };
+                view! {
+                    <button class:active=move ||ui.navigation.get().mode==mode aria-pressed=move ||(ui.navigation.get().mode==mode).to_string()
+                        title=label aria-label=label on:click=move |_|navigation_mode(handle,mode)>
+                        <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d=icon/></svg>
+                    </button>
+                }
             }).collect_view()}
+            <label class="through-walls" title=move ||ui.language.get().text("Go through walls","Traverser les murs","Atravesar paredes")>
+                <input type="checkbox" prop:checked=move ||ui.through_walls.get()
+                    aria-label=move ||ui.language.get().text("Go through walls","Traverser les murs","Atravesar paredes")
+                    on:change=move |e|ui.through_walls.set(event_target_checked(&e))/>
+                <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M4 4h16v16H4zM4 9h16m-16 6h16m-10-11v5m4 0v6m-4 0v5"/></svg>
+            </label>
         </div>
     }
 }
@@ -2323,7 +2363,7 @@ fn MovementButton(control: Control) -> impl IntoView {
             on:keydown=move |e|{if e.key()==" "||e.key()=="Enter"{e.prevent_default();navigation_control(handle,control,true);}}
             on:keyup=move |_|navigation_control(handle,control,false)
             on:blur=move |_|navigation_control(handle,control,false)
-        >{control.symbol()}</button>
+        ><kbd aria-hidden="true">{control.symbol()}</kbd></button>
     }
 }
 
@@ -2585,12 +2625,14 @@ fn ConstructionBrowser() -> impl IntoView {
     let ui = expect_context::<Ui>();
     let handle = expect_context::<Handle>();
     view! {
-        <div class="dock-section world-coordinates"><div class="section-heading"><h2>"World coordinates"</h2><button class="icon-button" title="Go to GPS position" on:click=move |_|show_dialog("location-dialog")>"◎"</button></div>
-            <div class="reference-origin"><span>"Coordinate reference"</span><strong>{move ||ui.current.get().map(|w|format!("{:.7}°, {:.7}°",w.geo.latitude,w.geo.longitude)).unwrap_or_default()}</strong><small>"Fixed origin, not your camera position. X east · Y north · Z up."</small></div>
-            <div class="coordinate-rule"><strong>{format!("{} × {} studs", ergo_world::BLOCK_SIZE, ergo_world::BLOCK_SIZE)}</strong><span>{format!("{} bricks high ({} plates)", ergo_world::BLOCK_HEIGHT_PLATES / 3, ergo_world::BLOCK_HEIGHT_PLATES)}</span></div><p class="subtle">"Each cell spans 1 arc-second east and north. Cells locate pieces; they do not physically anchor them. Constructions rest on the ground or use explicit ground anchors."</p>
-            <button class="text-button" on:click=move |_|show_dialog("location-dialog")>"Go to a location"<span>"↗"</span></button>
+        <div class="map-position">
+            <NavigationModes/>
+            <LiveLocation/>
+            <button class="button map-action map-goto" on:click=move |_|show_dialog("location-dialog")>
+                <span aria-hidden="true">"⌖"</span>{move ||ui.language.get().text("Go to GPS","Aller aux coordonnées","Ir a coordenadas")}
+            </button>
         </div>
-        <div class="dock-section browser"><div class="section-heading"><h2>"Constructions"</h2><span class="count-badge">{move ||if ui.common_world.get().is_some(){ui.common_assemblies.get().len()}else{ui.worlds.get().len()}}</span></div>
+        <div class="dock-section browser"><div class="section-heading"><h2>{move ||ui.language.get().text("Constructions","Constructions","Construcciones")}</h2></div>
             <Show when=move ||ui.common_world.get().is_some()><CommonConstructionList/></Show>
             <div class="world-list">{move ||ui.worlds.get().into_iter().map(|world|{let id=world.id.clone();let model=world.clone();view!{
                 <button class="world-item" class:active=move ||ui.current.get().is_some_and(|w|w.id==id) on:click=move |_|open_world(handle,model.clone())><span class="world-thumbnail">{if world.name.contains("pavilion"){ "⌂" }else{"▦"}}</span><span><strong>{world.name.clone()}</strong><small>{format!("{} bricks",number(world.brick_count))}</small></span><span class="world-more">"›"</span></button>
@@ -2601,25 +2643,15 @@ fn ConstructionBrowser() -> impl IntoView {
             }).collect_view()}</div></Show>
             <Show when=move ||ui.shared_cursor.get().is_some()><button class="text-button" on:click=move |_|more_shared_regions(handle)>"More shared regions"</button></Show>
         </div>
-        <div class="dock-section"><h2>"Viewport"</h2><label class="toggle-row"><span>"Base grid"</span><input type="checkbox" checked on:change=move |e|with_client(handle,|c|{if let Some(r)=&mut c.renderer{r.grid=event_target_checked(&e);r.changed();}})/></label>
-            <NavigationModes/>
-            <p class="subtle compact">{move ||ui.navigation.get().mode.instructions()}</p>
-            <Show when=move ||ui.navigation.get().mode!=NavigationMode::Orbit><p class="subtle compact">"Focus the canvas for keyboard controls."</p><p class="subtle compact">{move ||format!("Speed: {:.1} studs/s",ui.navigation.get().speed)}</p></Show>
-            <Show when=move ||ui.navigation.get().mode==NavigationMode::Walk>
-                <p class="subtle compact">{format!("Step up ≤{STEP_HEIGHT} vertical units · Jump height {JUMP_HEIGHT} units with gravity and collisions.")}</p>
-                <label class="range-label" for="eye-height">"Eye height"<span>"brick units"</span></label>
-                <input id="eye-height" type="number" min=MIN_EYE_HEIGHT max=MAX_EYE_HEIGHT step="0.5" value=ui.navigation.get_untracked().eye_height on:input=move |e|with_client(handle,|c|{if let Some(r)=&mut c.renderer{r.set_eye_height(event_target_value(&e).parse().unwrap_or(DEFAULT_EYE_HEIGHT));}})/>
-            </Show>
-            <label class="range-label" for="explode">"Separate layers"<span>"Visual only"</span></label><input id="explode" type="range" min="0" max="1" step="0.02" value="0" on:input=move |e|with_client(handle,|c|{if c.simulation.is_none()&&let Some(r)=&mut c.renderer{r.explode=event_target_value(&e).parse().unwrap_or(0.0);r.changed();}})/>
-            <label class="range-label" for="fog-distance">"Viewing distance (fog)"<span>{move ||format!("{:.0} studs",ui.fog.get())}</span></label><input id="fog-distance" type="range" min="200" max="4096" step="100" prop:value=move ||ui.fog.get().to_string() on:input=move |e|{let value=event_target_value(&e).parse::<f64>().unwrap_or(2200.0);ui.fog.set(value);with_client(handle,|c|{if let Some(r)=&mut c.renderer{r.fog_distance=value;r.distance=r.distance.min(value*0.9);r.changed();}});}/>
-            <p class="subtle compact">"Visible blocks only · automatic distance LOD"</p>
-            <label class="range-label" for="render-quality">"Render detail"<span>"Visual only"</span></label>
-            <select id="render-quality" aria-label="Render detail" prop:value=move ||ui.render_quality.get() on:change=move |event|{
+        <div class="map-detail">
+            <label for="render-quality">{move ||ui.language.get().text("Detail","Détail","Detalle")}</label>
+            <select id="render-quality" aria-label=move ||ui.language.get().text("Render detail","Détail du rendu","Detalle de renderizado")
+                prop:value=move ||ui.render_quality.get() on:change=move |event|{
                 let value=event_target_value(&event);
                 let policy=match value.as_str(){"high"=>ergo_client::scene::RenderPolicy::DETAILED_INTERACTIVE,"performance"=>ergo_client::scene::RenderPolicy::PERFORMANCE,_=>ergo_client::scene::RenderPolicy::INTERACTIVE};
                 ui.render_quality.set(value);with_client(handle,|client|if let Some(renderer)=&mut client.renderer{renderer.set_policy(policy);});
-            }><option value="auto">"Auto (balanced)"</option><option value="performance">"Performance"</option><option value="high">"High (per-brick LOD)"</option></select>
-            <p class="subtle compact">{move ||format!("{} octree nodes · geometry instanced on GPU",ui.nodes.get())}</p>
+            }><option value="auto">"Auto"</option><option value="performance">{move ||ui.language.get().text("Low","Faible","Bajo")}</option><option value="high">{move ||ui.language.get().text("High","Élevé","Alto")}</option></select>
+            <button class="icon-button" title="Workspace tools" aria-label="Workspace tools" on:click=move |_|show_dialog("local-tools")>"⚙"</button>
         </div>
     }
 }
@@ -2628,41 +2660,68 @@ fn ConstructionBrowser() -> impl IntoView {
 fn CommonConstructionList() -> impl IntoView {
     let ui = expect_context::<Ui>();
     let handle = expect_context::<Handle>();
-    let sort = RwSignal::new("name".to_owned());
-    let descending = RwSignal::new(false);
+    let sort = RwSignal::new("distance".to_owned());
+    let search_text = RwSignal::new(String::new());
     let export_format = RwSignal::new("ldraw".to_owned());
+    Effect::new(move |_| {
+        let count = ui.common_assemblies.with(Vec::len);
+        let search = !ui.common_query.get().is_empty();
+        if !ui.common_loading.get()
+            && ui.common_error.get().is_none()
+            && ui.common_more.get().is_some()
+            && ((search && count == 0) || (!search && sort.get() != "distance" && count < 100))
+        {
+            common::more(handle);
+        }
+    });
     view! {
-        <div class="construction-sort"><label for="construction-sort">"Sort"</label>
-            <select id="construction-sort" aria-label="Sort constructions" on:change=move |e|{let key=event_target_value(&e);descending.set(key=="date"||key=="size");sort.set(key);}>
-                <option value="name">"Name"</option><option value="author">"Author"</option><option value="date">"Date"</option><option value="size">"Size"</option>
-            </select><button class="icon-button" aria-label="Reverse construction sort order" title=move ||if descending.get(){"Descending"}else{"Ascending"} on:click=move |_|descending.update(|v|*v=!*v)>{move ||if descending.get(){"↓"}else{"↑"}}</button>
+        <form class="map-search" role="search" on:submit=move |event|{event.prevent_default();common::search(handle,search_text.get_untracked());}>
+            <input type="search" maxlength="120" aria-label=move ||ui.language.get().text("Search all constructions","Chercher une construction","Buscar construcciones")
+                placeholder=move ||ui.language.get().text("Search all constructions","Chercher une construction","Buscar construcciones")
+                prop:value=move ||search_text.get() on:input=move |event|search_text.set(event_target_value(&event))/>
+            <button class="button map-action" type="submit" aria-label=move ||ui.language.get().text("Search","Chercher","Buscar")>
+                <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="10" cy="10" r="5"/><path d="m14 14 5 5"/></svg>
+            </button>
+        </form>
+        <div class="construction-sort">
+            <select id="construction-sort" disabled=move ||!ui.common_query.get().is_empty()
+                aria-label=move ||ui.language.get().text("Sort constructions","Trier les constructions","Ordenar construcciones") on:change=move |e|sort.set(event_target_value(&e))>
+                <option value="distance">{move ||ui.language.get().text("Nearest","À proximité","Más cercanas")}</option>
+                <option value="name">{move ||ui.language.get().text("Name · nearest 100","Nom · 100 plus proches","Nombre · 100 más cercanas")}</option>
+                <option value="date">{move ||ui.language.get().text("Date · nearest 100","Date · 100 plus proches","Fecha · 100 más cercanas")}</option>
+            </select>
+            <button class="icon-button" title=move ||ui.language.get().text("Refresh near the current view","Actualiser autour de la vue","Actualizar cerca de la vista")
+                aria-label=move ||ui.language.get().text("Refresh nearby","Actualiser à proximité","Actualizar cercanas")
+                on:click=move |_|{search_text.set(String::new());common::search(handle,String::new());}>"↻"</button>
         </div>
-        <Show when=move ||ui.common_more.get().is_some()><small class="construction-sort-scope">"Sorts loaded constructions"</small></Show>
         <ul class="world-list construction-list" aria-label="Constructions in shared world" tabindex="0"
             aria-busy=move ||ui.common_loading.get().to_string()
             on:scroll=move |event| {
                 if let Some(element)=event.current_target().and_then(|target|target.dyn_into::<web_sys::HtmlElement>().ok()) {
-                    if element.scroll_height()-element.scroll_top()-element.client_height()<96 {common::more(handle);}
+                    if element.scroll_height()-element.scroll_top()-element.client_height()<96
+                        && (!ui.common_query.get_untracked().is_empty()||sort.get_untracked()=="distance"||ui.common_assemblies.get_untracked().len()<100) {common::more(handle);}
                 }
             }>
-            {move ||{let mut items=ui.common_assemblies.get();common::sort(&mut items,&sort.get(),descending.get());items.into_iter().map(|assembly| {
-                let author=assembly.author().to_owned();let date=assembly.date();let size=assembly.piece_count.map(number).unwrap_or_else(||"—".into());
+            {move ||{let mut items=ui.common_assemblies.get();let order=sort.get();if ui.common_query.get().is_empty()&&order!="distance"{items.truncate(100);common::sort(&mut items,&order,order=="date");}items.into_iter().map(|assembly| {
+                let details=format!("{} · {}",assembly.author(),assembly.date());
                 let id=assembly.id;let active=id.clone();
-                let attribute=id.clone();let name=assembly.name;let title=name.clone();
+                let attribute=id.clone();let name=assembly.name;let title=format!("{name}\n{details}");
                 view!{<li><button class="world-item" data-assembly-id=attribute class:active=move ||ui.focused_assembly.get().as_ref()==Some(&active)
-                    title=title disabled=move ||ui.busy.get()&&!ui.navigating.get() on:click=move |_|common::open(handle,id.clone())>
-                    <span class="world-thumbnail" aria-hidden="true">"▦"</span><span class="construction-summary"><strong>{name}</strong><small class="construction-author" title=author.clone()>{author.clone()}</small><time class="construction-date">{date}</time></span><small class="construction-size" title="Piece count">{size}</small>
+                    title=title disabled=move ||!ui.geometry_ready.get()||(ui.busy.get()&&!ui.navigating.get()) on:click=move |_|common::open(handle,id.clone())>
+                    <span class="construction-summary"><strong>{name}</strong></span>
                 </button></li>}
-            }).collect_view()}}
-        </ul>
-        <Show when=move ||ui.common_loading.get()><p class="subtle compact" role="status">"Refreshing constructions…"</p></Show>
+             }).collect_view()}}
+            <Show when=move ||ui.common_more.get().is_some()&&(!ui.common_query.get().is_empty()||sort.get()=="distance"||ui.common_assemblies.get().len()<100)>
+                <li><button class="text-button" disabled=move ||ui.common_loading.get() on:click=move |_|common::more(handle)>{move ||ui.language.get().text("Load more","Afficher plus","Ver más")}</button></li>
+            </Show>
+         </ul>
+        <Show when=move ||ui.common_loading.get()><p class="subtle compact" role="status">{move ||ui.language.get().text("Loading…","Chargement…","Cargando…")}</p></Show>
         <Show when=move ||ui.common_error.get().is_some()><p class="subtle compact construction-list-status" role="status">{move ||ui.common_error.get().unwrap_or_default()}</p></Show>
-        <div class="construction-list-actions">
-            <button class="text-button" disabled=move ||ui.common_loading.get() on:click=move |_|common::refresh(handle)>"Refresh list"</button>
-            <Show when=move ||ui.common_more.get().is_some()><button class="text-button" disabled=move ||ui.common_loading.get() on:click=move |_|common::more(handle)>"Load more"</button></Show>
-        </div>
+        <Show when=move ||ui.common_more.get().is_none()&&ui.common_assemblies.get().is_empty()&&!ui.common_loading.get()&&ui.common_error.get().is_none()>
+            <p class="subtle compact" role="status">{move ||ui.language.get().text("No constructions found","Aucune construction","No hay construcciones")}</p>
+        </Show>
         <div class="construction-export"><select aria-label="Construction export format" on:change=move |e|export_format.set(event_target_value(&e))><option value="ldraw">"LDraw / MPD"</option><option value="ergo">"Ergo JSON"</option></select>
-            <button class="text-button" disabled=move ||ui.focused_assembly.get().is_none() on:click=move |_|common::download(handle,&export_format.get_untracked())>"Download construction"</button>
+            <button class="button map-action" disabled=move ||ui.focused_assembly.get().is_none() on:click=move |_|common::download(handle,&export_format.get_untracked())>{move ||ui.language.get().text("Download","Télécharger","Descargar")}</button>
         </div>
     }
 }
@@ -2876,11 +2935,11 @@ fn LocationDialog() -> impl IntoView {
                     Ok(())
                 });
                 close_dialog("location-dialog");
+                if ui.common_query.get_untracked().is_empty() {common::refresh(handle);}
             }>
-                <div class="modal-heading"><h2>"Go to a location"</h2><button type="button" class="icon-button" aria-label="Close location dialog" on:click=move |_|close_dialog("location-dialog")>"×"</button></div>
-                <p>"A storage block maps to one arc-second in latitude and longitude."</p>
-                <label>"Latitude"<input type="number" step="any" min="-90" max="90" prop:value=move ||lat.get() on:input=move |e|lat.set(event_target_value(&e))/></label>
-                <label>"Longitude"<input type="number" step="any" min="-180" max="180" prop:value=move ||lon.get() on:input=move |e|lon.set(event_target_value(&e))/></label>
+                <div class="modal-heading"><h2>{move ||ui.language.get().text("Go to GPS","Aller aux coordonnées","Ir a coordenadas")}</h2><button type="button" class="icon-button" aria-label=move ||ui.language.get().text("Close","Fermer","Cerrar") on:click=move |_|close_dialog("location-dialog")>"×"</button></div>
+                <label>{move ||ui.language.get().text("Latitude","Latitude","Latitud")}<input type="number" required step="any" min="-90" max="90" prop:value=move ||lat.get() on:input=move |e|lat.set(event_target_value(&e))/></label>
+                <label>{move ||ui.language.get().text("Longitude","Longitude","Longitud")}<input type="number" required step="any" min="-180" max="180" prop:value=move ||lon.get() on:input=move |e|lon.set(event_target_value(&e))/></label>
                 <button type="button" class="button quiet full" on:click=move |_| {
                     let Ok(geo)=web_sys::window().unwrap().navigator().geolocation() else { ui.fail("Geolocation is unavailable"); return; };
                     let success=wasm_bindgen::closure::Closure::once_into_js(move |position:web_sys::Position| {
@@ -2888,8 +2947,8 @@ fn LocationDialog() -> impl IntoView {
                     });
                     let error=wasm_bindgen::closure::Closure::once_into_js(move |_:JsValue|ui.fail("Location access failed. Enter coordinates manually or allow location access in your browser"));
                     geo.get_current_position_with_error_callback(success.unchecked_ref(),Some(error.unchecked_ref())).ok();
-                }>"Use my current location"</button>
-                <div class="modal-footer"><span>"X east · Y north · Z up"</span><button class="button primary" type="submit">"Go to coordinates"</button></div>
+                }>{move ||ui.language.get().text("Use my location","Ma position","Usar mi ubicación")}</button>
+                <div class="modal-footer"><button class="button primary" type="submit">{move ||ui.language.get().text("Go","Aller","Ir")}</button></div>
             </form>
         </dialog>
     }

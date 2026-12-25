@@ -9,8 +9,8 @@ it does not open alternate worlds.
 ## Storage, verification, and computation
 
 - **S3** is the authoritative durable store and handles bulk reads and writes of
-  world data. Use packed objects for bulk loading and unloading rather than
-  transferring one object per brick.
+  world data. Use packed objects to trade some extra storage and transfer for
+  fewer dependent remote requests.
 - **The server** streams large inputs from S3 in bounded pages where practical.
   It owns authoritative indexes, validation, structural checks, and publication.
   Delegate the expensive part of those operations when the result can be checked
@@ -24,6 +24,12 @@ it does not open alternate worlds.
 
 This is a design principle. The sections below describe the current
 implementation, including structural solves that still run on the server.
+
+Keep world reads behind the same-origin API. It resolves the accepted snapshot
+and checks current access before handing out metadata or geometry. Raw bucket
+keys and content hashes do not encode those checks. If bulk bandwidth becomes
+the bottleneck, consider a CDN for explicitly public immutable bundles; first
+measure cold S3 request counts and time to first byte.
 
 ## Client engine
 
@@ -61,9 +67,12 @@ job API, private cache files, part I/O and authenticated remote requests. A sing
 continuously driven Tokio runtime serves browser jobs while stdio waits.
 
 Native remote handlers open shared constructions, read allowance/last-position
-context and publish validated edits. For indexed sparse edits, the native
-bridge reads revision-pinned packed cells and rules, indexes the bodies, finds
-the affected domain and computes the stability proof before sending the write.
+context and publish validated edits. The browser returns the tool result and
+any proposed workspace snapshot in one short loopback request. The stdio
+worker owns the rest of the edit, so certification and publication do not
+require that browser connection. For indexed sparse edits, the native bridge
+reads revision-pinned packed cells and rules, indexes the bodies, finds the
+affected domain and computes the stability proof before sending the write.
 The bridge does not render or run rigid-body dynamics.
 Browser jobs return actual WebGL PNGs, not generated concept illustrations.
 Publication credentials remain in the native process, outside local WASM.
@@ -79,8 +88,9 @@ simulation or rendering. Important routes include:
   `/api/ground/{x}/{y}`.
 - `/api/import`: convert an uploaded model to an Ergo preview.
 - `/api/shared-worlds` and `/api/shared-worlds/{id}`: the one hosted world/head.
-- Assembly lists, bounded `/location`, metadata-only `/workspace`, authoring
-  `/workspace/pages`, shared mesh, rules and piece APIs.
+- Assembly lists, the [spatial index](persistence-indexing.md#construction-lookup-and-cell-freshness),
+  bounded `/location`, metadata-only `/workspace`, authoring `/workspace/pages`,
+  shared mesh, rules and piece APIs.
 - `/view`, cell pages, accepted history, events, grants and retention controls.
 - `/api/user-position`: private own-user last camera/target context.
 - `/api/auth/me`, `/api/auth/mcp-token`, `/api/auth/logout` and Google callbacks.
@@ -127,10 +137,12 @@ frozen-model normalization, through this same gate rather than a preliminary cop
 
 For [client-certified sparse edits](paged-authoring.md#client-certified-sparse-edits),
 the server checks the proposed domain against the complete affected domain
-during the write, verifies canonical geometry and checks every load case with
-the independent witness verifier. The native client constructs or solves for
-the contact and joint reactions. Imports, direct commit requests and ordinary
-workspace PATCHes continue to use the server solver.
+during the write and verifies canonical geometry. The native client computes
+the contact and joint reactions for the complete load profile. The server
+independently verifies gravity and three randomly selected lateral cases in
+each component and records the selection in the audit. Imports, direct commit
+requests and ordinary workspace PATCHes continue to use the server solver on
+the complete profile.
 
 Audit and model/policy links publish with the accepted head. An uncertain write is
 fenced and not blindly retried. See [validation](validation-gates.md),

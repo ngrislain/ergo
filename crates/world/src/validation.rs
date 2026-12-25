@@ -27,6 +27,7 @@ pub use working_state::{
 
 pub const OVERLAP_TOLERANCE: f64 = 0.0001;
 const MAX_COMPRESSION_SUPPORT_POINTS: usize = 16_384;
+const CLIENT_LATERAL_CHECKS: usize = 3;
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct StaticTolerances {
@@ -69,22 +70,19 @@ pub struct ValidationReport {
     pub inferred_joints: usize,
     pub checked_bricks: usize,
     pub max_displacement: f64,
-    /// None on historical reports. False means the certificate consumes no
-    /// joint strength; the method distinguishes contact-only and anchored proofs.
-    /// True when the certificate loads at least one joint (its capacity is
-    /// then consumed); false for a contact-only proof.
+    /// Whether a checked load case consumes joint strength. None on historical
+    /// reports; for sampled proofs, this describes only the checked cases.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub joint_strength_required: Option<bool>,
-    /// Largest joint load / capacity ratio in the certificate.
+    /// Largest joint load / capacity ratio among the checked cases.
     #[serde(default)]
     pub max_joint_utilisation: f64,
     /// Independent islands connected by joints or admissible bearing contacts;
     /// zero when unavailable on historical or unvalidated reports.
     #[serde(default)]
     pub stability_components: usize,
-    /// Largest island that required the general equilibrium solver (zero when
-    /// every island was certified by constructive compression alone, or when
-    /// unavailable on historical/unvalidated reports).
+    /// Largest island with a checked general equilibrium case. Zero when all
+    /// checked cases use compression, or on historical/unvalidated reports.
     #[serde(default)]
     pub largest_equilibrium_component: usize,
     #[serde(default)]
@@ -108,6 +106,10 @@ pub struct SeededLoadReport {
     pub interval_s: f64,
     pub samples: u32,
     pub extreme_cases: usize,
+    /// Zero-based lateral case indices checked in every component of a sampled
+    /// client proof. Gravity is always checked and is not included in this list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checked_extreme_cases: Option<Vec<usize>>,
     pub required_traction_ratio: f64,
 }
 
@@ -220,12 +222,36 @@ enum StabilityTask<'a> {
         remaining: usize,
         sparse_equilibrium: bool,
     },
-    Verify(std::slice::Iter<'a, LoadEvidence>),
+    Verify {
+        cases: std::slice::Iter<'a, LoadEvidence>,
+        random_rank: &'a mut dyn FnMut() -> u128,
+    },
 }
 
 impl<'a> StabilityTask<'a> {
+    fn sample_lateral_cases(
+        &mut self,
+        components: usize,
+        lateral_cases: usize,
+    ) -> Result<Option<Vec<usize>>> {
+        let Self::Verify { cases, random_rank } = self else {
+            return Ok(None);
+        };
+        let expected = components * (1 + lateral_cases);
+        ensure!(cases.len() >= expected, "Missing stability load case");
+        ensure!(
+            cases.len() == expected,
+            "Unexpected extra stability load case"
+        );
+        let mut selected: Vec<_> = (0..lateral_cases).collect();
+        selected.sort_by_cached_key(|_| random_rank());
+        selected.truncate(CLIENT_LATERAL_CHECKS);
+        selected.sort_unstable();
+        Ok(Some(selected))
+    }
+
     fn next_evidence(&mut self) -> Result<Option<&'a LoadEvidence>> {
-        if let Self::Verify(cases) = self {
+        if let Self::Verify { cases, .. } = self {
             return Ok(Some(cases.next().context("Missing stability load case")?));
         }
         Ok(None)
@@ -256,7 +282,7 @@ impl<'a> StabilityTask<'a> {
                 proof.cases.push(LoadEvidence::Compression(reactions));
                 Ok(true)
             }
-            Self::Verify(_) => {
+            Self::Verify { .. } => {
                 let Some(LoadEvidence::Compression(reactions)) = evidence else {
                     anyhow::bail!("Missing compression witness");
                 };
@@ -304,7 +330,7 @@ impl<'a> StabilityTask<'a> {
                 proof.cases.push(evidence);
                 Ok(certificate)
             }
-            Self::Verify(_) => match evidence {
+            Self::Verify { .. } => match evidence {
                 Some(LoadEvidence::Equilibrium(reactions)) => {
                     equilibrium::verify_witness(problem, reactions, workspace)
                 }
@@ -332,16 +358,6 @@ impl<'a> StabilityTask<'a> {
         *remaining -= reactions.len();
         proof.cases.push(LoadEvidence::Compression(reactions));
         Ok(true)
-    }
-
-    fn finish(&mut self) -> Result<()> {
-        if let Self::Verify(cases) = self {
-            ensure!(
-                cases.next().is_none(),
-                "Unexpected extra stability load case"
-            );
-        }
-        Ok(())
     }
 }
 
@@ -496,8 +512,10 @@ pub fn prove_publication_with_encoding(
     Ok(proof)
 }
 
-/// Recheck geometry and each proposed load case on the server's authoritative
-/// domain. A rejected proof never falls back to a server solve.
+/// Recheck all geometry and the client's witness encodings. Independently
+/// verify gravity and a subset of lateral cases in every component. The caller
+/// supplies an independent random ranking key per lateral case after receiving
+/// the complete proof. A rejected proof never falls back to a server solve.
 pub fn verify_publication(
     input: &dyn ValidationInput,
     joints: &mut ValidationConstraints,
@@ -505,6 +523,7 @@ pub fn verify_publication(
     measurements: &crate::physical::ConnectionMeasurements,
     workspace: &mut dyn crate::equilibrium::SolverWorkspace,
     proof: &StabilityProof,
+    mut random_rank: impl FnMut() -> u128,
 ) -> Result<ValidationReport> {
     proof.check_limits(input.len())?;
     let mut report = validate_constraints(
@@ -514,9 +533,13 @@ pub fn verify_publication(
         measurements,
         workspace,
         LoadProfile::Publication,
-        StabilityTask::Verify(proof.cases.iter()),
+        StabilityTask::Verify {
+            cases: proof.cases.iter(),
+            random_rank: &mut random_rank,
+        },
     )?;
-    report.method = format!("verified client {}", report.method);
+    report.method =
+        "sampled client stability proof (gravity and selected lateral loads; no simulation)".into();
     Ok(report)
 }
 
@@ -706,7 +729,6 @@ fn validate_constraints(
         &horizontal_loads,
         &mut stability_task,
     )?;
-    stability_task.finish()?;
     let report = ValidationReport {
         collision_model:
             "nominal body boxes with finite registered connector clearance; visual studs excluded"
@@ -731,6 +753,7 @@ fn validate_constraints(
             interval_s: shake::INTERVAL_S,
             samples: shake::SAMPLES,
             extreme_cases: horizontal_loads.len(),
+            checked_extreme_cases: stability.checked_extreme_cases,
             required_traction_ratio: shake::PEAK_ACCELERATION_G,
         }),
         compression_issue: stability.compression_issue,
@@ -747,6 +770,7 @@ struct StabilityCertificate {
     compression_issue: Option<CompressionIssue>,
     components: usize,
     largest_equilibrium_component: usize,
+    checked_extreme_cases: Option<Vec<usize>>,
 }
 
 /// No island is independently supported at an artificial cut: discovery joins
@@ -797,16 +821,34 @@ fn certify_input_components(
         compression_issue: None,
         components: count,
         largest_equilibrium_component: 0,
+        checked_extreme_cases: stability_task
+            .sample_lateral_cases(count, horizontal_loads.len())?,
     };
     for component in 0..count {
-        let mut problem = None;
+        let mut problem: Option<crate::equilibrium::StoredProblem> = None;
         let mut loaded_joints = 0;
         // Bearing reactions for the extreme loads lie in |F_horizontal| ≤
         // 0.01 F_normal. That cone and the joint limits are convex, so mixing
         // complete witnesses proves the interior samples without solving them.
-        for horizontal in std::iter::once(DVec2::ZERO).chain(horizontal_loads.iter().copied()) {
-            let load = StaticLoad::with_horizontal_g(horizontal);
+        let loads = std::iter::once(DVec2::ZERO).chain(horizontal_loads.iter().copied());
+        for (case, horizontal) in loads.enumerate() {
             let evidence = stability_task.next_evidence()?;
+            if let Some(evidence) = evidence
+                && case > 0
+                && result
+                    .checked_extreme_cases
+                    .as_ref()
+                    .is_some_and(|selected| !selected.contains(&(case - 1)))
+            {
+                crate::equilibrium::check_witness_encoding(
+                    problem
+                        .as_ref()
+                        .context("Missing gravity witness problem")?,
+                    evidence,
+                )?;
+                continue;
+            }
+            let load = StaticLoad::with_horizontal_g(horizontal);
             let mut bearings = Vec::new();
             let (compression, issue) = if let Some(evidence) = evidence {
                 // Verification has the client's reactions. It neither
@@ -1742,10 +1784,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn client_compression_proof_uses_real_contacts_and_covers_every_load() {
+    fn client_proof_checks_gravity_and_samples_lateral_cases_in_every_component() {
         let mut demo = crate::demo::Demo::new();
         demo.add("3003", 4, 0., 0., 0.);
         demo.add("3003", 4, 0., 1., 0.);
+        demo.add("3003", 4, 8., 0., 0.);
         let measurements = crate::physical::ConnectionMeasurements::default();
         let tolerances = StaticTolerances::default();
         let mut scene = scene(demo);
@@ -1759,7 +1802,8 @@ mod tests {
                 .iter()
                 .all(|case| matches!(case, LoadEvidence::Compression(_)))
         );
-        let verify = |proof: &StabilityProof| {
+        let verify = |proof: &StabilityProof, reverse: bool| {
+            let mut rank = 0;
             verify_publication(
                 &input,
                 &mut ValidationConstraints::new(Box::<MemoryValidationState>::default()),
@@ -1767,23 +1811,58 @@ mod tests {
                 &measurements,
                 &mut MemoryWorkspace::default(),
                 proof,
+                || {
+                    rank += 1;
+                    if reverse { u128::MAX - rank } else { rank }
+                },
             )
         };
-        assert_eq!(verify(&proof).unwrap().equilibrium_solver.local_solves, 0);
+        let report = verify(&proof, false).unwrap();
+        assert_eq!(report.equilibrium_solver.local_solves, 0);
+        assert_eq!(report.stability_components, 2);
+        let loads = report.seeded_loads.unwrap();
+        assert_eq!(loads.checked_extreme_cases.unwrap(), [0, 1, 2]);
+        assert!(loads.extreme_cases > CLIENT_LATERAL_CHECKS);
         let missing = proof.cases.pop().unwrap();
         assert!(
-            verify(&proof)
+            verify(&proof, false)
                 .unwrap_err()
                 .to_string()
                 .contains("Missing stability load case")
         );
         proof.cases.push(missing);
-        let LoadEvidence::Compression(reactions) = &mut proof.cases[0] else {
+
+        // The last lateral case belongs to the second component. Its encoding
+        // still has to be valid even when its balance is outside the sample.
+        let LoadEvidence::Compression(reactions) = proof.cases.last_mut().unwrap() else {
+            unreachable!()
+        };
+        let original = reactions[0];
+        reactions[0].0 = u32::MAX;
+        assert!(
+            verify(&proof, false)
+                .unwrap_err()
+                .to_string()
+                .contains("invalid or duplicate reaction")
+        );
+        let LoadEvidence::Compression(reactions) = proof.cases.last_mut().unwrap() else {
+            unreachable!()
+        };
+        reactions[0] = (original.0, original.1 * 2.);
+        assert!(verify(&proof, false).is_ok());
+        assert!(
+            verify(&proof, true)
+                .unwrap_err()
+                .to_string()
+                .contains("not in equilibrium")
+        );
+
+        let LoadEvidence::Compression(reactions) = &mut proof.cases[1 + loads.extreme_cases] else {
             unreachable!()
         };
         reactions.clear();
         assert!(
-            verify(&proof)
+            verify(&proof, false)
                 .unwrap_err()
                 .to_string()
                 .contains("not in equilibrium")

@@ -2,10 +2,28 @@
 
 ## [Unreleased]
 
+## [v0.12.0] — 2026-12-25
+
+### Added
+
+- Browse constructions nearest first or search the packed catalogue by name or
+  ID. Clients can compare Merkle versions and fetch only changed packed geometry
+  pages at the accepted revision.
+- The compact workbench puts GPS, movement modes, wall pass-through, search
+  and downloads in the left panel, with a one-click full-screen control.
+
 ### Changed
 
 - MCP builds sparse-edit stability proofs locally from revision-pinned indexed
   cells. Upgrade the server and the native bridge together.
+- The construction list reads packed summaries directly from the accepted S3
+  index instead of caching catalogue responses in S3. Existing worlds need a
+  verified `shared-index-assemblies` backfill before rollout.
+- The server checks gravity and three randomly selected lateral load cases per
+  component of a submitted sparse-edit proof and records the selection in the
+  audit. The client still computes a proof for the complete load profile.
+- Walking adds camera sway from actual steps, and jumps and falls use
+  Earth gravity at avatar scale. Arrow, A and Z controls use outlined keycaps.
 
 ### Fixed
 
@@ -16,6 +34,8 @@
   accessories before solving for bearings, then verify the full equilibrium.
 - Certified edits can omit zero reactions from general equilibrium proofs when
   the server advertises support. Existing dense proofs remain supported.
+- Large certified edits can configure the overall native MCP wait separately
+  from the HTTP deadlines for draft retrieval and submission.
 
 ## [v0.11.0] — 2026-12-14
 
@@ -714,7 +734,8 @@ Billing-provider automation, exact global nearest-neighbor search, and optical
 material simulation remain future work. Live cloud deployment is separate from
 the repository's mocked infrastructure and isolated application checks.
 
-[Unreleased]: https://github.com/ngrislain/ergo/compare/v0.11.0...HEAD
+[Unreleased]: https://github.com/ngrislain/ergo/compare/v0.12.0...HEAD
+[v0.12.0]: https://github.com/ngrislain/ergo/compare/v0.11.0...v0.12.0
 [v0.11.0]: https://github.com/ngrislain/ergo/compare/v0.10.0...v0.11.0
 [v0.10.0]: https://github.com/ngrislain/ergo/compare/v0.9.0...v0.10.0
 [v0.9.0]: https://github.com/ngrislain/ergo/compare/v0.8.1...v0.9.0

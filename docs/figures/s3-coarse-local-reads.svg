@@ -1,11 +1,11 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="704" viewBox="0 0 1120 704" role="img" aria-labelledby="title desc">
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="769" viewBox="0 0 1120 769" role="img" aria-labelledby="title desc">
   <title id="title">Use coarse S3 reads for regions and exact indexes for edits</title>
-  <desc id="desc">The browser uses packed pages and builds a resident octree. MCP position lookup caches sorted physical bounds. Edits reuse verified neighbor rows stored under the same cell octree and validate the complete affected domain.</desc>
+  <desc id="desc">The browser uses packed pages and builds a resident octree. The area list reads construction occupancy and names. Clients compare packed-cell versions before fetching updated poses. MCP position lookup caches sorted physical bounds. Edits reuse verified neighbor rows and validate the complete affected domain.</desc>
   <defs>
     <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10Z" fill="#547184"/></marker>
     <style>text{font-family:Arial,sans-serif;fill:#21394a}.title{font-size:30px;font-weight:700}.label{font-size:18px;font-weight:700}.body{font-size:15px}.sub{font-size:15px;fill:#446174}.arrow{fill:none;stroke:#547184;stroke-width:1.7;marker-end:url(#arrow)}</style>
   </defs>
-  <rect width="1120" height="704" rx="16" fill="#f5f9fc"/>
+  <rect width="1120" height="769" rx="16" fill="#f5f9fc"/>
   <text x="40" y="53" class="title">Use coarse S3 reads for regions and exact indexes for edits</text>
   <text x="40" y="81" class="sub">Fetch batches when an operation needs a neighbourhood; take a direct path when it already knows an ID.</text>
 
@@ -33,6 +33,12 @@
   <text x="372" y="358" class="body">Cell octree → verified neighbor rows,</text><text x="372" y="379" class="body">watched geometry, membership and joints.</text>
   <text x="750" y="358" class="body">Validated against the affected domain,</text><text x="750" y="379" class="body">not whatever happens to be cached.</text>
 
+  <rect x="40" y="398" width="1040" height="58" rx="6" fill="#e4f2ed"/>
+  <text x="58" y="423" class="label">Area list and cell freshness</text><text x="58" y="444" class="sub">Metadata only</text>
+  <text x="372" y="423" class="body">Cell occupancy → assembly labels</text><text x="372" y="444" class="body">Packed geometry → Merkle versions</text>
+  <text x="750" y="423" class="body">Sort names locally; compare cell versions</text><text x="750" y="444" class="body">to choose which poses to fetch.</text>
+
+  <g transform="translate(0 65)">
   <text x="40" y="435" class="label">MCP lookup: read packed cells, cache their derived index</text>
   <rect x="40" y="451" width="273" height="170" rx="7" fill="#e4f2ed"/>
   <text x="58" y="476" class="body">S3: coarse, bounded chunks</text><text x="58" y="496" class="sub">Plan reads by cell coverage.</text>
@@ -64,4 +70,5 @@
   <text x="931" y="550" class="body">Search the box;</text><text x="931" y="573" class="sub">skip the sorted tail.</text>
   <text x="40" y="653" class="body">256 MiB per process, least-recently-used eviction. Skip caching if free space is too low.</text>
   <text x="40" y="678" class="sub">Keep the accepted revision and coverage explicit. Disk copies are disposable and do not grant access or authorize a commit.</text>
+  </g>
 </svg>

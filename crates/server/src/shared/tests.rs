@@ -14,6 +14,8 @@ mod loading;
 mod packed;
 #[path = "tests_resize.rs"]
 mod resize;
+#[path = "tests_spatial_index.rs"]
+mod spatial_index;
 #[path = "tests_spilling.rs"]
 mod spilling;
 
@@ -528,10 +530,10 @@ async fn discovery_metadata_revalidates_before_storage_walks_and_rechecks_permis
     let (cold_app, cold_headers) = http(&cold);
     let mut request = Request::get(&paths[0]).body(Body::empty()).unwrap();
     request.headers_mut().extend(cold_headers);
-    let persistent = cold_app.oneshot(request).await.unwrap();
-    assert_eq!(persistent.status(), StatusCode::OK);
-    assert_eq!(persistent.headers()["x-ergo-metadata-cache"], "persistent");
-    assert_eq!(persistent.headers()["etag"], versions[0]);
+    let cold = cold_app.oneshot(request).await.unwrap();
+    assert_eq!(cold.status(), StatusCode::OK);
+    assert_eq!(cold.headers()["x-ergo-metadata-cache"], "miss");
+    assert_eq!(cold.headers()["etag"], versions[0]);
     let mut changed = scene(120.);
     changed.name = "Changed metadata".into();
     service
@@ -559,7 +561,7 @@ async fn discovery_metadata_revalidates_before_storage_walks_and_rechecks_permis
 }
 
 #[tokio::test]
-async fn legacy_discovery_returns_unknown_size_instead_of_counting_every_member() {
+async fn discovery_uses_the_index_count_when_the_rule_header_has_no_count() {
     let service = service();
     let (head, imported) = seeded(&service, scene(100.)).await;
     let repo = service.repo(&head.id).unwrap();
@@ -583,7 +585,7 @@ async fn legacy_discovery_returns_unknown_size_instead_of_counting_every_member(
     assert_eq!(status, StatusCode::OK);
     assert_eq!(page["items"].as_array().unwrap().len(), 1);
     assert_eq!(page["items"][0]["id"], imported.assembly.to_string());
-    assert!(page["items"][0]["piece_count"].is_null());
+    assert_eq!(page["items"][0]["piece_count"], 2);
 }
 
 #[tokio::test]
@@ -2445,23 +2447,37 @@ async fn all_geometry_can_be_deleted_without_a_minimum_or_world_size_counter() {
     let (status, before) = json(&app, "GET", &url, &headers, None).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(before["items"].as_array().unwrap().len(), 1);
-    let request = CommitRequest {
+    let remove = |base, id: ContentId| CommitRequest {
         joints: Vec::new(),
-        base: head.revision,
-        pieces: imported
-            .pieces
-            .values()
-            .map(|id| PieceEdit {
-                id: id.clone(),
-                geometry: None,
-                mesh: None,
-            })
-            .collect(),
+        base,
+        pieces: vec![PieceEdit {
+            id,
+            geometry: None,
+            mesh: None,
+        }],
         rules: Vec::new(),
         message: "clear bounded assembly".into(),
     };
+    let partial = service
+        .prepare(
+            &head.id,
+            "alice",
+            remove(head.revision, imported.pieces[&2].clone()),
+        )
+        .await
+        .unwrap()
+        .publish()
+        .await
+        .unwrap();
+    let (status, listing) = json(&app, "GET", &url, &headers, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(listing["items"][0]["piece_count"], 1);
     service
-        .prepare(&head.id, "alice", request)
+        .prepare(
+            &head.id,
+            "alice",
+            remove(partial.revision, imported.pieces[&1].clone()),
+        )
         .await
         .unwrap()
         .publish()
@@ -2492,6 +2508,65 @@ async fn all_geometry_can_be_deleted_without_a_minimum_or_world_size_counter() {
     let (status, after) = json(&app, "GET", &url, &headers, None).await;
     assert_eq!(status, StatusCode::OK);
     assert!(after["items"].as_array().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn construction_index_backfill_recovers_stale_counts_and_creation_without_rewriting_rules() {
+    let service = service();
+    let (head, imported) = seeded(&service, scene(100.)).await;
+    let repo = service.repo(&head.id).unwrap();
+    let mut tx = repo.begin("main").await.unwrap();
+    let path = paged::rule_path(&imported.assembly, 0);
+    let mut header: paged::RulesHeader = tx.get(&path).await.unwrap().unwrap();
+    header.creation = None;
+    // Reproduce a world from before the index: the low-level delete left a
+    // member row tombstoned but did not update the canonical header count.
+    tx.remove(&root(3).child(4).unwrap()).await.unwrap();
+    tx.remove(&paged::row(&imported.assembly, 1, 2))
+        .await
+        .unwrap();
+    tx.put(&path, &header).await.unwrap();
+    let legacy = tx
+        .commit("fixture", "Pre-index world", Default::default())
+        .await
+        .unwrap();
+    let before = legacy.snapshot.id().clone();
+    legacy.snapshot.close().await.unwrap();
+    let (app, headers) = http(&service);
+    let url = format!("/api/shared-worlds/{}/assemblies", head.id);
+    let (status, _) = json(&app, "GET", &url, &headers, None).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    let report = service.index_assemblies(&head.id, false).await.unwrap();
+    assert_eq!(report["revision"], before.as_str());
+    assert_eq!(report["missing_before"], 1);
+    assert_eq!(report["fully_indexed"], false);
+
+    let backfill = service.index_assemblies(&head.id, true).await.unwrap();
+    assert_ne!(backfill["revision"], report["revision"]);
+    assert_eq!(backfill["canonical_basis"], report["canonical_basis"]);
+    let (status, listing) = json(&app, "GET", &url, &headers, None).await;
+    assert_eq!(status, StatusCode::OK, "{listing}");
+    assert_eq!(listing["items"][0]["id"], imported.assembly.as_str());
+    assert_eq!(listing["items"][0]["piece_count"], 1);
+    assert_eq!(listing["items"][0]["created_by"], "alice");
+    assert!(listing["items"][0]["created_at"].as_u64().unwrap() > 0);
+
+    let checked = service.index_assemblies(&head.id, false).await.unwrap();
+    assert_eq!(checked["fully_indexed"], true);
+    assert_eq!(checked["canonical_basis"], report["canonical_basis"]);
+    let rerun = service.index_assemblies(&head.id, true).await.unwrap();
+    assert_eq!(rerun["revision"], backfill["revision"]);
+    let historical = repo.accepted_snapshot("main", &before).await.unwrap();
+    assert_eq!(
+        historical
+            .get::<paged::RulesHeader>(&path)
+            .await
+            .unwrap()
+            .unwrap()
+            .piece_count,
+        Some(2)
+    );
+    historical.close().await.unwrap();
 }
 
 #[tokio::test]

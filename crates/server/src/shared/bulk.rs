@@ -28,6 +28,55 @@ fn page_path(coord: BlockCoord, shard: u8) -> OctreePath {
     )
 }
 
+/// List the immutable value IDs under one packed cell without opening geometry.
+pub(super) async fn page_versions(
+    snapshot: &Snapshot,
+    coord: BlockCoord,
+) -> SharedResult<BTreeMap<u8, ContentId>> {
+    let path = block_path(coord);
+    let page = snapshot.scan_page_prefetched(&path, None, 256).await?;
+    ensure!(page.next.is_none(), "Packed cell has too many pages");
+    let mut versions = BTreeMap::new();
+    for (key, version) in page.leaves {
+        let [a, b, c] = key.octants()[path.octants().len()..] else {
+            return Err(anyhow::anyhow!("Invalid packed page address").into());
+        };
+        ensure!(a < 4, "Invalid packed page shard");
+        versions.insert((a << 6) | (b << 3) | c, version);
+    }
+    Ok(versions)
+}
+
+/// Read only explicitly requested pages from a packed cell at this snapshot.
+pub(super) async fn read_shards(
+    snapshot: &Snapshot,
+    coord: BlockCoord,
+    shards: &[u8],
+    mut consume: impl FnMut(Page) -> SharedResult<()>,
+) -> SharedResult<()> {
+    ensure!(
+        block_header(snapshot, coord)
+            .await?
+            .is_some_and(|header| header.packed),
+        "Selected cell has no packed geometry at this revision"
+    );
+    let mut pages = futures::stream::iter(shards.iter().copied())
+        .map(|shard| async move {
+            let page: Page = snapshot
+                .get_limited(&page_path(coord, shard), PAGE_BYTES)
+                .await?
+                .ok_or_else(SharedError::missing)?;
+            page.check(coord)?;
+            ensure!(page.shard == shard, "Spatial page path mismatch");
+            Ok::<_, SharedError>(page)
+        })
+        .buffered(8);
+    while let Some(page) = pages.try_next().await? {
+        consume(page)?;
+    }
+    Ok(())
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Page {
     format: String,
@@ -180,7 +229,7 @@ pub(super) async fn read_block(
     Ok(true)
 }
 
-async fn block_header(
+pub(super) async fn block_header(
     snapshot: &Snapshot,
     coord: BlockCoord,
 ) -> SharedResult<Option<spatial::BlockHeader>> {
@@ -624,6 +673,76 @@ impl SharedWorlds {
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    #[tokio::test]
+    async fn repaint_changes_only_its_packed_page_and_can_be_read_separately() {
+        let repo = Repository::new(
+            Arc::new(object_store::memory::InMemory::new()),
+            "branch-versions",
+        )
+        .unwrap();
+        repo.create("main").await.unwrap();
+        let mut tx = repo.begin("main").await.unwrap();
+        let coord = [0, 0, 0].into();
+        tx.put(
+            &spatial::directory(coord),
+            &spatial::BlockHeader {
+                coord,
+                paged: true,
+                packed: true,
+            },
+        )
+        .await
+        .unwrap();
+        let mut demo = ergo_world::demo::Demo::new();
+        demo.add("3003", 4, 0., 0., 0.);
+        let piece = |shard| Piece {
+            id: format!("{shard:02x}{:062x}", 0).parse().unwrap(),
+            assembly: ContentId::of(b"assembly"),
+            local_id: u32::from(shard) + 1,
+            geometry: Geometry::of(&demo.bricks[0]),
+            mesh: ContentId::of(b"mesh"),
+            replicas: BTreeSet::from([coord]),
+        };
+        let left = piece(1u8);
+        let right = piece(2u8);
+        let mut updates = Updates::default();
+        updates.replace(&mut tx, None, Some(&left)).await.unwrap();
+        updates.replace(&mut tx, None, Some(&right)).await.unwrap();
+        updates.flush(&mut tx).await.unwrap();
+        let first = tx
+            .commit("test", "Two branches", Default::default())
+            .await
+            .unwrap();
+        let before = page_versions(&first.snapshot, coord).await.unwrap();
+
+        let mut tx = repo.begin("main").await.unwrap();
+        let mut repainted = left.clone();
+        repainted.geometry.color = 14;
+        updates
+            .replace(&mut tx, Some(&left), Some(&repainted))
+            .await
+            .unwrap();
+        updates.flush(&mut tx).await.unwrap();
+        let second = tx
+            .commit("test", "Repaint one branch", Default::default())
+            .await
+            .unwrap();
+        let after = page_versions(&second.snapshot, coord).await.unwrap();
+        assert_eq!(before[&2], after[&2]);
+        assert_ne!(before[&1], after[&1]);
+        let mut refreshed = Vec::new();
+        read_shards(&second.snapshot, coord, &[1], |page| {
+            refreshed.extend(page.pieces.into_values());
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert_eq!(refreshed.len(), 1);
+        assert_eq!(refreshed[0].id, left.id);
+        assert_eq!(refreshed[0].geometry.color, 14);
+    }
+
     #[tokio::test]
     async fn projection_overflow_falls_back_without_rejecting_canonical_edits() {
         let repo =

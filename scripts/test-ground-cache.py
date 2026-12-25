@@ -34,8 +34,11 @@ with sync_playwright() as playwright:
         page.route('**/api/ground/**', ground)
         page.goto(args.url + '/app', wait_until='domcontentloaded')
         expect(page.locator('.status-message')).to_contain_text('Construction loaded', timeout=30000)
-        fog = page.get_by_label('Viewing distance (fog)')
+        page.get_by_role('button', name='Workspace tools', exact=True).click()
+        tools = page.locator('#local-tools')
+        fog = tools.get_by_label('Viewing distance (fog)', exact=True)
         fog.evaluate('(input)=>{input.value=400;input.dispatchEvent(new Event("input",{bubbles:true}));}')
+        tools.get_by_role('button', name='Close', exact=True).click()
         canvas = page.locator('#world-canvas')
         expect(canvas).to_have_attribute('data-ground-patterns', '1', timeout=30000)
         # Ground requests are pumped four at a time every twelve rendered

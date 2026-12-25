@@ -2,9 +2,12 @@
 use ergo_world::{Aabb, BlockCoord, Brick, physical, spatial::Octree};
 use glam::DVec3;
 
-pub const STEP_HEIGHT: f64 = 3.0;
-pub const JUMP_HEIGHT: f64 = 12.0;
-const GRAVITY: f64 = physical::GRAVITY_M_S2 / physical::BRICK_HEIGHT_M;
+pub const STEP_HEIGHT: f64 = 1.0;
+// At the default camera height, the avatar sees from 1.65 m above its feet.
+// This scale applies only to avatar navigation, not the physical brick model.
+const AVATAR_METERS_PER_HEIGHT_UNIT: f64 = 1.65 / crate::navigation::DEFAULT_EYE_HEIGHT;
+pub const JUMP_HEIGHT: f64 = 0.50 / AVATAR_METERS_PER_HEIGHT_UNIT;
+const GRAVITY: f64 = physical::GRAVITY_M_S2 / AVATAR_METERS_PER_HEIGHT_UNIT;
 const RADIUS: f64 = 0.28;
 const SKIN: f64 = 1e-5;
 const MAX_SUBSTEP: f64 = 1.0 / 240.0;
@@ -14,6 +17,7 @@ pub struct Scene<'a> {
     pub tree: &'a Octree,
     pub eye_height: f64,
     pub blocked: &'a dyn Fn(BlockCoord) -> bool,
+    pass_through_walls: bool,
 }
 
 impl<'a> Scene<'a> {
@@ -36,7 +40,10 @@ impl<'a> Scene<'a> {
                 position.min(position + remaining) - radius,
                 position.max(position + remaining) + radius,
             );
-            let mut obstacles = self.colliders(sweep).collect::<Vec<_>>();
+            let mut obstacles = Vec::new();
+            if !self.pass_through_walls {
+                obstacles.extend(self.colliders(sweep));
+            }
             let lo = BlockCoord::at(sweep.min);
             let hi = BlockCoord::at(sweep.max);
             if [hi.0 - lo.0, hi.1 - lo.1, hi.2 - lo.2]
@@ -96,7 +103,14 @@ impl<'a> Scene<'a> {
             tree,
             eye_height,
             blocked,
+            pass_through_walls: false,
         }
+    }
+
+    /// Skip lateral brick collisions without changing the loaded-cell boundary.
+    pub fn through_walls(mut self, enabled: bool) -> Self {
+        self.pass_through_walls = enabled;
+        self
     }
 
     fn colliders(&self, bounds: Aabb) -> impl Iterator<Item = Aabb> + '_ {
@@ -131,9 +145,10 @@ impl<'a> Scene<'a> {
     pub fn clear(&self, feet: DVec3) -> bool {
         let body = self.body(feet);
         self.loaded(body)
-            && !self
-                .colliders(body)
-                .any(|b| (body.max.min(b.max) - body.min.max(b.min)).min_element() > SKIN)
+            && (self.pass_through_walls
+                || !self
+                    .colliders(body)
+                    .any(|b| (body.max.min(b.max) - body.min.max(b.min)).min_element() > SKIN))
     }
 
     pub fn support_height(&self, x: f64, z: f64, ceiling: f64) -> f64 {
@@ -165,7 +180,7 @@ impl<'a> Scene<'a> {
             .max(feet.y)
     }
 
-    fn grounded(&self, feet: DVec3) -> bool {
+    pub(crate) fn grounded(&self, feet: DVec3) -> bool {
         (feet.y - self.support_height(feet.x, feet.z, feet.y + SKIN)).abs() <= SKIN
     }
 
@@ -175,6 +190,13 @@ impl<'a> Scene<'a> {
         }
         let mut next = feet;
         next[axis] += movement;
+        if self.pass_through_walls {
+            return if self.loaded_between(feet, next) {
+                next
+            } else {
+                feet
+            };
+        }
         if self.clear(next) {
             return next;
         }
@@ -343,6 +365,28 @@ mod tests {
         assert!(position.x <= ergo_world::BLOCK_SIZE - RADIUS);
     }
 
+    #[test]
+    fn through_walls_keeps_floor_and_unloaded_cell_boundaries() {
+        let world = TestWorld::new([brick([1., 0., -10.], [1.1, 10., 10.])]);
+        let blocked = |cell: BlockCoord| cell.0 > 0;
+        let scene = Scene::new(&world.bricks, &world.tree, 4., &blocked).through_walls(true);
+        assert!(scene.fly_slide(DVec3::new(0., 4., 1.), DVec3::X * 6.).x > 5.);
+        assert!(
+            scene
+                .fly_slide(DVec3::new(0., 4., 1.), DVec3::NEG_Y * 10.)
+                .y
+                > 0.
+        );
+        assert!(scene.fly_slide(DVec3::new(126., 4., 1.), DVec3::X * 8.).x < 128.);
+        let mut walker = Walker::default();
+        let mut feet = DVec3::new(0., 0., 1.);
+        for _ in 0..20 {
+            feet = walker.advance(&scene, feet, DVec3::X * 8., 0.05, false);
+        }
+        assert!(feet.x > 1.1);
+        assert_eq!(feet.y, 0.);
+    }
+
     fn brick(min: [f64; 3], max: [f64; 3]) -> Brick {
         let bounds = Aabb::new(min.into(), max.into());
         Brick {
@@ -376,8 +420,12 @@ mod tests {
     }
 
     #[test]
-    fn walks_up_three_units_but_not_taller_obstacles() {
-        for (height, climbs) in [(3.0, true), (3.01, false), (12.0, false)] {
+    fn walks_up_one_unit_but_not_taller_obstacles() {
+        for (height, climbs) in [
+            (STEP_HEIGHT, true),
+            (STEP_HEIGHT + 0.01, false),
+            (12.0, false),
+        ] {
             let world = TestWorld::new([brick([1.0, 0.0, -2.0], [8.0, height, 2.0])]);
             let scene = world.scene();
             let mut walker = Walker::default();
@@ -397,23 +445,13 @@ mod tests {
     }
 
     #[test]
-    fn step_checks_the_entire_upward_head_sweep() {
-        let world = TestWorld::new([
-            brick([1.0, 0.0, -2.0], [8.0, 3.0, 2.0]),
-            brick([-2.0, 2.0, -2.0], [0.7, 2.01, 2.0]),
-        ]);
+    fn upward_sweep_hits_a_plate_between_two_clear_positions() {
+        let world = TestWorld::new([brick([-2.0, 2.0, -2.0], [2.0, 2.01, 2.0])]);
         let mut scene = world.scene();
-        // The shortest selectable body fits both below and above this plate;
-        // endpoint-only clearance would incorrectly teleport through it.
         scene.eye_height = MIN_EYE_HEIGHT;
-        let mut walker = Walker::default();
-        let mut feet = DVec3::ZERO;
-        for _ in 0..20 {
-            feet = walker.advance(&scene, feet, DVec3::X * 18.0, 1.0 / 60.0, false);
-            assert!(scene.clear(feet));
-        }
-        assert!(feet.x + RADIUS <= 1.0 + SKIN);
-        assert!(feet.y.abs() < SKIN);
+        assert!(scene.clear(DVec3::ZERO));
+        assert!(scene.clear(DVec3::Y * 3.));
+        assert_eq!(scene.upward_limit(DVec3::ZERO, 3.), 2.0 - scene.height());
     }
 
     #[test]
@@ -422,7 +460,7 @@ mod tests {
         let scene = world.scene();
         let mut walker = Walker::default();
         let mut feet = DVec3::Y * 4.0;
-        for _ in 0..20 {
+        for _ in 0..60 {
             feet = walker.advance(&scene, feet, DVec3::X * 18.0, 1.0 / 60.0, false);
             assert!(feet.y <= 4.0);
             assert!(scene.clear(feet));
@@ -448,18 +486,21 @@ mod tests {
     }
 
     #[test]
-    fn jump_peaks_at_twelve_units_above_takeoff_and_lands() {
+    fn jump_rises_half_a_meter_above_takeoff_and_lands() {
         let world = TestWorld::new([brick([-5.0, 0.0, -5.0], [5.0, 3.0, 5.0])]);
         let scene = world.scene();
         let mut walker = Walker::default();
         let mut feet = DVec3::Y * 3.0;
         let mut peak: f64 = feet.y;
-        for i in 0..120 {
+        for i in 0..240 {
             feet = walker.advance(&scene, feet, DVec3::ZERO, 1.0 / 240.0, i == 0);
             peak = peak.max(feet.y);
             assert!(scene.clear(feet));
         }
-        assert!((peak - 15.0).abs() < 0.003, "peak: {peak}");
+        assert!(
+            ((peak - 3.0) * AVATAR_METERS_PER_HEIGHT_UNIT - 0.50).abs() < 0.001,
+            "peak: {peak}"
+        );
         assert!((feet.y - 3.0).abs() < SKIN);
         assert_eq!(walker.vertical_velocity, 0.0);
     }
@@ -472,7 +513,7 @@ mod tests {
         let mut feet = DVec3::ZERO;
         for i in 0..120 {
             feet = walker.advance(&scene, feet, DVec3::ZERO, 1.0 / 120.0, true);
-            if i > 45 {
+            if i > 82 {
                 assert!(feet.y.abs() < SKIN);
             }
         }
@@ -487,7 +528,7 @@ mod tests {
 
     #[test]
     fn jump_hits_a_thin_ceiling_and_falls_back_down() {
-        let world = TestWorld::new([brick([-5.0, 6.0, -5.0], [5.0, 6.01, 5.0])]);
+        let world = TestWorld::new([brick([-5.0, 5.0, -5.0], [5.0, 5.01, 5.0])]);
         let scene = world.scene();
         let mut walker = Walker::default();
         let mut feet = DVec3::ZERO;
@@ -495,10 +536,10 @@ mod tests {
         for i in 0..30 {
             feet = walker.advance(&scene, feet, DVec3::ZERO, 1.0 / 30.0, i == 0);
             peak = peak.max(feet.y);
-            assert!(feet.y + scene.height() <= 6.0 + SKIN);
+            assert!(feet.y + scene.height() <= 5.0 + SKIN);
             assert!(scene.clear(feet));
         }
-        assert!(peak > 1.0);
+        assert!(peak > 0.70);
         assert!(feet.y.abs() < SKIN);
     }
 
@@ -518,16 +559,29 @@ mod tests {
 
     #[test]
     fn jump_clears_an_obstacle_too_tall_to_step() {
-        let world = TestWorld::new([brick([1.0, 0.0, -2.0], [3.0, 4.0, 2.0])]);
+        let world = TestWorld::new([brick([1.25, 0.0, -2.0], [1.65, 1.07, 2.0])]);
         let scene = world.scene();
         let mut walker = Walker::default();
         let mut feet = DVec3::ZERO;
-        for i in 0..30 {
-            feet = walker.advance(&scene, feet, DVec3::X * 18.0, 1.0 / 60.0, i == 0);
+        for i in 0..60 {
+            feet = walker.advance(&scene, feet, DVec3::X * 5.5, 1.0 / 60.0, i == 0);
             assert!(scene.clear(feet));
         }
-        assert!(feet.x > 8.0);
+        assert!(feet.x > 3.0);
         assert!(feet.y.abs() < SKIN);
+    }
+
+    #[test]
+    fn falls_at_earth_gravity_in_avatar_meters() {
+        let world = TestWorld::new([]);
+        let scene = world.scene();
+        let mut walker = Walker::default();
+        let mut feet = DVec3::Y * 20.0;
+        for _ in 0..10 {
+            feet = walker.advance(&scene, feet, DVec3::ZERO, 0.05, false);
+        }
+        let fall = (20.0 - feet.y) * AVATAR_METERS_PER_HEIGHT_UNIT;
+        assert!((fall - 0.5 * 9.80665 * 0.5_f64.powi(2)).abs() < 1e-8);
     }
 
     #[test]

@@ -813,6 +813,30 @@ pub(crate) fn solve_witness(
     Ok((certificate, reactions))
 }
 
+/// Check the submitted representation without evaluating physical equilibrium.
+pub(crate) fn check_witness_encoding(
+    problem: &dyn ProblemInput,
+    evidence: &crate::certification::LoadEvidence,
+) -> Result<()> {
+    use crate::certification::LoadEvidence;
+    let layout = Layout::of_input(problem);
+    match evidence {
+        LoadEvidence::Compression(reactions) => {
+            equilibrium_bearing::check_sparse_reactions(&layout, reactions, true)
+        }
+        LoadEvidence::SparseEquilibrium(reactions) => {
+            equilibrium_bearing::check_sparse_reactions(&layout, reactions, false)
+        }
+        LoadEvidence::Equilibrium(reactions) => {
+            ensure!(
+                reactions.len() == layout.columns && reactions.iter().all(|v| v.is_finite()),
+                "Invalid/nonfinite equilibrium witness"
+            );
+            Ok(())
+        }
+    }
+}
+
 /// Check a proposed reaction vector against a trusted canonical problem.
 /// This path does not call a numerical solver or accept client capacities.
 pub(crate) fn verify_witness(

@@ -192,9 +192,20 @@ async fn indexed_certification_reads_pinned_cells_and_checks_the_client_domain()
     let (status, accepted) =
         super::json(&app, "PATCH", &endpoint, &headers, Some(valid.clone())).await;
     assert_eq!(status, StatusCode::OK, "{accepted}");
-    assert_eq!(
-        accepted["accepted"]["audit"]["validation"]["equilibrium_solver"]["local_solves"],
-        0
+    let validation = &accepted["accepted"]["audit"]["validation"];
+    assert_eq!(validation["equilibrium_solver"]["local_solves"], 0);
+    let loads = &validation["seeded_loads"];
+    let checked = loads["checked_extreme_cases"].as_array().unwrap();
+    assert_eq!(checked.len(), 3);
+    assert!(
+        checked
+            .windows(2)
+            .all(|pair| pair[0].as_u64() < pair[1].as_u64())
+    );
+    assert!(
+        checked
+            .iter()
+            .all(|index| index.as_u64().unwrap() < loads["extreme_cases"].as_u64().unwrap())
     );
     assert!(accepted["pieces"]["3"].is_string());
     let (status, _) = super::json(&app, "PATCH", &endpoint, &headers, Some(valid)).await;

@@ -526,6 +526,71 @@ impl Tree {
         };
         Ok(crate::ScanPage { leaves, next })
     }
+    pub async fn scan_ranked(
+        &mut self,
+        root: Option<&ContentId>,
+        region: &OctreePath,
+        after: Option<&OctreePath>,
+        limit: usize,
+        rank: impl Fn(&OctreePath) -> (u128, u128),
+    ) -> Result<crate::ScanPage> {
+        use std::{cmp::Reverse, collections::BinaryHeap};
+
+        if !(1..=128).contains(&limit) || after.is_some_and(|a| !region.is_prefix_of(a)) {
+            return Err(Error::InvalidCursor);
+        }
+        let mut pending = BinaryHeap::new();
+        let start = self.region(root, region).await?.target;
+        if let RegionTarget::Subtree(id) = start {
+            pending.push(Reverse((rank(region).0, region.clone(), id)));
+        } else if matches!(start, RegionTarget::Covered { .. }) {
+            return Err(Error::CoveredByLeaf(region.clone()));
+        }
+        let cursor = after.map(|path| (rank(path).0, path));
+        let mut leaves = Vec::with_capacity(limit + 1);
+        let mut visited = 0;
+        while let Some(Reverse((distance, path, id))) = pending.pop() {
+            if cursor.is_some_and(|(distance, _)| rank(&path).1 < distance) {
+                continue;
+            }
+            visited += 1;
+            if visited > 16_384 {
+                return Err(Error::TraversalLimit { max_nodes: 16_384 });
+            }
+            let mut push =
+                |path: OctreePath, child| pending.push(Reverse((rank(&path).0, path, child)));
+            match self.node(&id).await? {
+                Node::Leaf { value, .. } => {
+                    if cursor.is_none_or(|cursor| (distance, &path) > cursor) {
+                        leaves.push((path, value));
+                        if leaves.len() > limit {
+                            leaves.pop();
+                            let next = leaves.last().map(|(path, _)| path.clone());
+                            return Ok(crate::ScanPage { leaves, next });
+                        }
+                    }
+                }
+                Node::Extension {
+                    path: suffix,
+                    child,
+                } => push(Self::descend(&path, &suffix)?, child),
+                Node::Branch { children, .. } => {
+                    if self.repo.cache_stats().capacity_bytes > 0 {
+                        self.prefetch_nodes(children.iter().flatten().cloned().collect())
+                            .await;
+                    }
+                    for (q, child) in children.into_iter().enumerate() {
+                        if let Some(child) = child {
+                            push(path.child(q as u8)?, child);
+                        }
+                    }
+                }
+                Node::Deleted { .. } => {}
+            }
+        }
+        Ok(crate::ScanPage { leaves, next: None })
+    }
+
     /// Sparse directory paging: stop at a logical depth instead of walking every
     /// descendant leaf. Returned CIDs identify nodes, not application payloads.
     pub async fn scan_level(

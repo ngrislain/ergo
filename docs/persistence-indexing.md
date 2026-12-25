@@ -130,6 +130,60 @@ materializing a browser packet or reading mesh vertices. It uses the same
 packed read projection and limits concurrent page reads to eight. It is an
 input for client experiments, not proof of a complete mechanical domain.
 
+### Construction lookup and cell freshness
+
+`GET /api/shared-worlds/{world}/spatial-index?cells=…` accepts a URL-encoded JSON
+array of 1–32 distinct `[east,north,up]` **cell coordinates**, for example
+`[[156,0,0],[157,0,0]]`. The optional `revision` pins the read to a retained
+accepted revision. Omit it to read the current head. The server checks current
+read permission either way.
+
+One packed occupancy record per occupied cell maps assembly IDs to live replica
+counts. The server reads only the selected cells, uses the construction directory
+to resolve each distinct assembly's name and summary once, and returns
+`{revision,cells,items}`. `cells` follows input order; each cell's `assemblies`
+lists its matching IDs. `items` contains one label per matching construction,
+including its world-wide piece count and creation metadata. A brick crossing
+a cell boundary can make its construction appear in both cells. The client
+can sort/filter the deduplicated labels and do finer spatial searches locally.
+The request admits up to 4,096 cell/assembly memberships; use smaller batches
+if it returns HTTP 413. The lookup reads neither piece nor mesh payloads.
+
+For a freshness-only check, add `versions_only=true` to skip occupancy and name
+lookups. Compare each cell's `(geometry_source, geometry_version)` for the same
+world and coordinate. A packed cell's version fingerprints its geometry Merkle
+subtree; an unrelated edit or rename leaves it unchanged. An `empty` source
+means there is no allocated cell, while `unpacked` uses the accepted revision
+as a conservative version. A changed source or version calls for a fresh read.
+Fetch changed cells at the response's `revision` with
+`/certification-input?revision=…&cells=…` (up to eight cells per batch), then
+deduplicate brick replicas and build fine indexes locally. The versions cover
+posed geometry, including repainting. Names, rule changes and mechanical
+completeness require their own reads. The full browser `/view` still revalidates
+by world revision.
+
+For a changed packed cell, request `page_versions` with
+`/spatial-index?cells=…&revision=…&versions_only=true&pages=true`. This walks the
+packed page directory without fetching bricks. Compare the `{shard:CID}` map,
+discard removed shards and reuse anything whose CID matches. A repaint changes
+only the containing shard; a cross-cell move can change shards in both its old
+and new replica cells. Fetch selected existing shards by sending one coordinate
+in `cells` and a JSON array in `shards` to `/certification-input` at that revision.
+The response is `data:{coord,shards,poses,partial:true}`. A subset of shards
+cannot mark the cell complete for dependency discovery.
+
+Accepted imports, moves and deletions update occupancy in the geometry
+transaction. A rename updates the shared label without rewriting its cells.
+See the [construction index backfill](storage-operations.md#construction-index-backfill)
+before serving the area list on existing worlds.
+
+`GET /api/shared-worlds/{world}/nearby-assemblies?x=…&y=…&z=…` walks the same
+sparse occupancy index nearest first, by squared cell-coordinate distance. It
+reads up to 16 occupied cells per page and returns each name at most once per
+page. Continue with the original centre, returned `revision` and `next` as
+`after`; clients deduplicate names by assembly ID across pages. The workbench
+uses the packed `/assemblies` directory for global name and ID search.
+
 ### Verified neighbor graph
 
 `/3/3` mirrors the same signed-coordinate octree as the canonical spatial

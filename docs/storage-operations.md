@@ -52,10 +52,47 @@ assembly headers keyed by aliases and stored meshes whose vertex stream differs
 from the library's. It never changes the head.
 
 Supported operator commands include `shared-part-inventory`, `shared-maintenance-status`, `shared-gc`,
-`shared-prune`, `shared-compact`, `shared-warm-view`, `shared-pack-world`,
+`shared-prune`, `shared-compact`, `shared-warm-view`, `shared-pack-world`, `shared-index-assemblies`,
 `shared-migrate-neighbors`, current-format namespace migration and current
 history installation. They have no public HTTP mutation endpoint. See
 [the runbook](operations.md).
+
+### Construction index backfill
+
+Before serving the construction directory and spatial list on an existing world,
+pause writers running the previous server and use the new binary with the existing
+S3 namespace:
+
+```sh
+target/release/ergo-server shared-index-assemblies "$ERGO_COMMON_WORLD_ID" --check
+target/release/ergo-server shared-index-assemblies "$ERGO_COMMON_WORLD_ID" --apply
+target/release/ergo-server shared-index-assemblies "$ERGO_COMMON_WORLD_ID" --check
+```
+
+`--check` inventories a pinned accepted head, exits nonzero on missing, extra or
+stale rows, and changes no accepted data. An unindexed world is expected to fail
+the first check. The inventory counts assembly membership keys and scans both
+canonical Piece branches once for their cell replicas. Replica counts aggregate
+in bounded local scratch without fetching meshes. `--apply` publishes the
+directory, occupancy and both readiness markers together. It preserves canonical
+data and retained revisions. A whole-root watch rejects concurrent publications;
+rerun against the accepted head after resolving any ambiguous outcome. Applying
+a complete index is a no-op.
+
+The old per-assembly directory is read only during the backfill. The retired
+`read-cache/metadata-cell128-v1` prefix contains discardable rendered responses
+and no accepted data. Retained immutable roots keep the index versions they
+originally selected.
+
+Require `fully_indexed: true`, `spatial_before.complete: true` and the original
+`canonical_basis` on the final check before resuming writes with the new server.
+If an earlier server accepts more edits, recheck the index before serving it.
+The spatial list returns HTTP 503 for a revision without its readiness marker;
+existing historical views and the geometry-only version query remain available
+for retained current-layout snapshots. After resizing a legacy grid, run the
+same construction-index backfill for the new cell addresses.
+
+### View-cache warm-up
 
 `shared-warm-view WORLD_ID X Y Z [RADIUS]` materializes the existing accepted region through
 the normal bounded reader and confirms its discardable cache packet. The optional radius

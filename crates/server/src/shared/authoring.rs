@@ -369,6 +369,7 @@ pub(super) async fn download(
 pub(super) struct AssemblyQuery {
     limit: Option<usize>,
     after: Option<String>,
+    revision: Option<ContentId>,
 }
 pub(super) async fn list(
     State(s): State<AppState>,
@@ -376,19 +377,22 @@ pub(super) async fn list(
     Path(id): Path<String>,
     Query(q): Query<AssemblyQuery>,
 ) -> SharedResult<Response> {
-    let snapshot = snapshot(&s, &id, &h, None).await?;
+    let snapshot = snapshot(&s, &id, &h, q.revision.as_ref()).await?;
     let after = q
         .after
         .as_deref()
         .map(str::parse::<OctreePath>)
+        .transpose()?
+        .map(assembly_index::cursor)
         .transpose()?;
     let limit = q.limit.unwrap_or(32).clamp(1, 128);
+    assembly_index::require_ready(&snapshot).await?;
     // Catalogue labels belong to this accepted snapshot. Do not expire an
     // unchanged catalogue every minute and force a cold object-store traversal.
     let etag = format!(
         "W/\"catalog-{}\"",
         ContentId::of(&canonical_cbor(&(
-            "assembly-list-v4",
+            "assembly-list-v6",
             &id,
             snapshot.id(),
             &after,
@@ -414,115 +418,24 @@ pub(super) async fn list(
             "memory",
         ));
     }
-    if let Some(bytes) =
-        super::metadata_cache::load(&s.shared.store, &id, snapshot.id(), &etag).await
-    {
-        s.shared
-            .read_cache
-            .metadata
-            .lock()
-            .unwrap()
-            .insert(etag.clone(), bytes.clone());
-        return Ok(super::metadata_cache::response(
-            Some(bytes),
-            &etag,
-            "persistent",
-        ));
-    }
-    let page = snapshot
-        .scan_level_prefetched(&root(4), 87, after.as_ref(), limit)
-        .await?;
-    use futures::{StreamExt, TryStreamExt};
-    let names = tokio::sync::Mutex::new(BTreeMap::<
-        String,
-        Arc<tokio::sync::OnceCell<Option<String>>>,
-    >::new());
-    let items: Vec<Option<serde_json::Value>> = futures::stream::iter(page.leaves)
-        .map(|(path, _)| {
-            let s = &s;
-            let snapshot = &snapshot;
-            let names = &names;
-            async move {
-                if let Some(header) = snapshot
-                    .get_limited::<paged::RulesHeader>(&path.child(0)?, s.shared.limits.bytes)
-                    .await?
-                {
-                    // Rule-header counts are summaries; individual deletions can
-                    // leave the header in place. The live membership probe remains
-                    // authoritative for whether this construction is still placed.
-                    let populated = !snapshot
-                        .scan_page_prefetched(&path.child(1)?, None, 1)
-                        .await?
-                        .leaves
-                        .is_empty();
-                    if populated {
-                        let creation = if let Some(creation) = &header.creation {
-                            Some(creation.clone())
-                        } else {
-                            // The immutable assembly birth identifies its real creator;
-                            // historical births did not record a creation timestamp.
-                            let birth: Vec<serde_json::Value> =
-                                snapshot.blob_limited(&header.id, 64 * 1024).await?;
-                            match birth.first().and_then(|v| v.as_str()) {
-                                Some("assembly-birth-v1") => {
-                                    let actor = birth
-                                        .get(2)
-                                        .and_then(|v| v.as_str())
-                                        .context("Invalid assembly birth")?;
-                                    let name =
-                                        names.lock().await.entry(actor.into()).or_default().clone();
-                                    Some(Creation {
-                                        created_by: actor.into(),
-                                        created_by_name: name
-                                            .get_or_try_init(|| s.shared.actor_name(actor))
-                                            .await?
-                                            .clone(),
-                                        created_at: None,
-                                    })
-                                }
-                                Some("assembly-birth-v2") => Some(
-                                    serde_json::from_value(
-                                        birth.get(4).context("Invalid assembly birth")?.clone(),
-                                    )
-                                    .context("Invalid creation metadata")?,
-                                ),
-                                _ => None,
-                            }
-                        };
-                        // Discovery must not walk thousands of legacy members
-                        // merely to display a size. Missing summaries stay
-                        // explicitly unknown until a normal edit records one.
-                        let count = header.piece_count;
-                        let mut item = serde_json::to_value(header)
-                            .context("Cannot encode assembly header")?;
-                        item["piece_count"] = serde_json::json!(count);
-                        item["created_by"] =
-                            serde_json::json!(creation.as_ref().map(|c| &c.created_by));
-                        item["created_by_name"] = serde_json::json!(
-                            creation.as_ref().and_then(|c| c.created_by_name.as_deref())
-                        );
-                        item["created_at"] =
-                            serde_json::json!(creation.as_ref().and_then(|c| c.created_at));
-                        return Ok(Some(item));
-                    }
-                }
-                Ok::<_, SharedError>(None)
-            }
-        })
-        .buffered(16)
-        .try_collect()
-        .await?;
-    let items: Vec<_> = items.into_iter().flatten().collect();
-    let bytes = bytes::Bytes::from(serde_json::to_vec(
-        &serde_json::json!({"items":items,"next":page.next.map(|p|p.to_string()),"revision":snapshot.id()}),
-    ).context("Cannot encode construction list")?);
+    let (items, next) =
+        assembly_index::list(&snapshot, after.as_ref(), limit, s.shared.limits.bytes).await?;
+    let items: Vec<_> = items
+        .into_iter()
+        .map(assembly_index::Summary::json)
+        .collect();
+    let bytes = bytes::Bytes::from(
+        serde_json::to_vec(
+            &serde_json::json!({"items":items,"next":next,"revision":snapshot.id()}),
+        )
+        .context("Cannot encode construction list")?,
+    );
     s.shared
         .read_cache
         .metadata
         .lock()
         .unwrap()
         .insert(etag.clone(), bytes.clone());
-    super::metadata_cache::persist(&s.shared.store, &id, snapshot.id(), &etag, &bytes).await;
     Ok(super::metadata_cache::response(Some(bytes), &etag, "miss"))
 }
 

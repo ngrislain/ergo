@@ -34,17 +34,19 @@ struct Job {
     name: String,
     arguments: Value,
     revision: u32,
+    accepted_proposal: Option<String>,
 }
 struct Workspace {
     scene: WorldExport,
     revision: u32,
+    accepted_proposal: Option<String>,
     path: PathBuf,
     measurements: ConnectionMeasurements,
 }
 struct Hub {
     workspace: Workspace,
     queue: VecDeque<Job>,
-    pending: HashMap<String, mpsc::Sender<Value>>,
+    pending: HashMap<String, mpsc::Sender<Completion>>,
 }
 #[derive(Clone)]
 struct Bridge {
@@ -85,6 +87,9 @@ fn http_error(e: impl ToString) -> HttpError {
         Json(json!({"error":e.to_string()})),
     )
 }
+fn tool_error(error: anyhow::Error) -> Value {
+    json!({"content":[{"type":"text","text":format!("{error:#}")}],"isError":true})
+}
 fn authorized(state: &Bridge, headers: &HeaderMap) -> std::result::Result<(), HttpError> {
     if headers.get("X-Ergo-Client").and_then(|h| h.to_str().ok()) == Some(&state.token) {
         Ok(())
@@ -118,64 +123,60 @@ async fn workspace(
     ))
 }
 #[derive(Deserialize)]
-struct Update {
-    job_id: String,
+struct Proposal {
     expected_revision: u32,
     scene: WorldExport,
 }
-async fn update(
-    State(s): State<Bridge>,
-    headers: HeaderMap,
-    Json(mut update): Json<Update>,
-) -> std::result::Result<Json<Value>, HttpError> {
-    authorized(&s, &headers)?;
+struct CommittedEdit {
+    shared_commit: Option<Value>,
+    cache_warning: Option<String>,
+}
+
+/// The stdio worker owns the proposal once the browser hands it off. No HTTP
+/// connection to the browser is needed while this operation runs.
+async fn commit_proposal(
+    s: &Bridge,
+    job_id: String,
+    mut proposal: Proposal,
+) -> Result<CommittedEdit> {
     let started = Instant::now();
     debug(format_args!(
         "wasm.update.start revision={} pieces={}",
-        update.expected_revision,
-        update.scene.bricks.len()
+        proposal.expected_revision,
+        proposal.scene.bricks.len()
     ));
-    let measurements = s.hub.lock().unwrap().workspace.measurements.clone();
-    normalize(&mut update.scene, &measurements).map_err(http_error)?;
-    {
+    let (measurements, path) = {
         let h = s.hub.lock().unwrap();
-        if !h.pending.contains_key(&update.job_id)
-            || h.workspace.revision != update.expected_revision
-        {
-            return Err((
-                StatusCode::CONFLICT,
-                Json(json!({"error":"Job expired or shared cache changed"})),
-            ));
-        }
-    }
+        ensure!(
+            h.workspace.revision == proposal.expected_revision,
+            "Working-copy revision changed before applying the proposal"
+        );
+        (h.workspace.measurements.clone(), h.workspace.path.clone())
+    };
+    normalize(&mut proposal.scene, &measurements)?;
     let mut remote = None;
     let mut cache_warning = None;
     if let Some(common) = &s.common {
         debug(format_args!("wasm.update.shared_commit.start"));
         let mut binding = common.lock().await;
-        ensure_update_revision(&s, &update)?;
-        let path = s.hub.lock().unwrap().workspace.path.clone();
         let before = s.hub.lock().unwrap().workspace.scene.clone();
-        if update.scene.bricks.len() > ergo_world::authoring::RESIDENT_PIECES {
-            return Err(http_error(
-                "Shared working view exceeds its resident piece limit",
-            ));
-        }
+        ensure!(
+            proposal.scene.bricks.len() <= ergo_world::authoring::RESIDENT_PIECES,
+            "Shared working view exceeds its resident piece limit"
+        );
         let publisher = s.publisher.as_ref().unwrap();
         let prepared = publisher
-            .prepare_edit(&binding, &before, &update.scene)
-            .await
-            .map_err(|error| http_error(format!("{error:#}")))?;
-        ensure_update_revision(&s, &update)?;
+            .prepare_edit(&binding, &before, &proposal.scene)
+            .await?;
         let mut journal = binding.clone();
         journal.pending = true;
-        atomic_write(&shared::state_path(&path), &journal).map_err(http_error)?;
+        atomic_write(&shared::state_path(&path), &journal)?;
         let result = publisher
             .commit_shared(
                 &mut binding,
                 prepared,
-                update.scene.clone(),
-                update.expected_revision + 1,
+                proposal.scene.clone(),
+                proposal.expected_revision + 1,
             )
             .await;
         let saved = atomic_write(&shared::state_path(&path), &*binding);
@@ -185,54 +186,40 @@ async fn update(
             binding.pending,
             saved.is_ok()
         ));
-        remote = Some(result.map_err(|error| http_error(format!("{error:#}")))?);
+        remote = Some(result?);
         if let Err(error) = saved {
             cache_warning = Some(format!(
                 "Shared edit confirmed; local binding cache could not be flushed: {error}"
             ));
         }
     }
-    let mut h = s.hub.lock().unwrap();
-    if !h.pending.contains_key(&update.job_id) || h.workspace.revision != update.expected_revision {
-        return Err((
-            StatusCode::CONFLICT,
-            Json(json!({"error":"Job expired or working-copy revision changed"})),
-        ));
-    }
     let saved = if s.common.is_some() {
-        persist_page(&h.workspace.path, &update.scene)
+        persist_page(&path, &proposal.scene)
     } else {
-        persist(&h.workspace.path, &update.scene)
+        persist(&path, &proposal.scene)
     };
     if let Err(error) = saved {
         if remote.is_none() {
-            return Err(http_error(error));
+            return Err(error);
         }
         cache_warning = Some(format!(
             "Shared edit confirmed; local scene cache could not be flushed: {error}"
         ));
     }
-    h.workspace.scene = update.scene;
+    let mut h = s.hub.lock().unwrap();
+    h.workspace.scene = proposal.scene;
     h.workspace.revision += 1;
+    h.workspace.accepted_proposal = Some(job_id);
     debug(format_args!(
         "wasm.update.finish revision={} cache_warning={} elapsed_ms={}",
         h.workspace.revision,
         cache_warning.is_some(),
         started.elapsed().as_millis()
     ));
-    Ok(Json(
-        json!({"revision":h.workspace.revision,"shared_commit":remote,"cache_warning":cache_warning}),
-    ))
-}
-fn ensure_update_revision(s: &Bridge, update: &Update) -> std::result::Result<(), HttpError> {
-    let h = s.hub.lock().unwrap();
-    if h.workspace.revision != update.expected_revision || !h.pending.contains_key(&update.job_id) {
-        return Err((
-            StatusCode::CONFLICT,
-            Json(json!({"error":"Shared cache changed before commit"})),
-        ));
-    }
-    Ok(())
+    Ok(CommittedEdit {
+        shared_commit: remote,
+        cache_warning,
+    })
 }
 async fn next_job(
     State(s): State<Bridge>,
@@ -256,6 +243,7 @@ async fn next_job(
 struct Completion {
     id: String,
     result: Value,
+    proposal: Option<Proposal>,
 }
 async fn complete(
     State(s): State<Bridge>,
@@ -268,7 +256,7 @@ async fn complete(
             "wasm.job.result tool_error={}",
             done.result["isError"] == true
         ));
-        let _ = sender.send(done.result);
+        let _ = sender.send(done);
     } else {
         debug(format_args!("wasm.job.result ignored_expired=true"));
     }
@@ -619,6 +607,17 @@ fn run() -> Result<()> {
         ensure!(!local, "--login and --local cannot be combined");
         return publish::open_login(publish_url, publish_token_file);
     }
+    let tool_timeout_seconds = std::env::var("ERGO_MCP_TOOL_TIMEOUT_SECONDS")
+        .ok()
+        .map(|value| value.parse::<u64>())
+        .transpose()
+        .context("ERGO_MCP_TOOL_TIMEOUT_SECONDS must be 1..10800")?
+        .unwrap_or(3600);
+    ensure!(
+        (1..=10800).contains(&tool_timeout_seconds),
+        "ERGO_MCP_TOOL_TIMEOUT_SECONDS must be 1..10800"
+    );
+    let tool_timeout = Duration::from_secs(tool_timeout_seconds);
     measurements.validate()?;
     // One continuously driven runtime serves HTTP jobs and remote requests even
     // while the stdio thread waits for a browser result.
@@ -915,16 +914,18 @@ fn run() -> Result<()> {
                                 "This is a partial shared working view. Whole-construction validation/simulation and implicit connected-component moves require a complete authoritative closure. Use explicit loaded groups for deliberate group edits; shared commits still validate the full affected domain."
                             );
                         }
-                        let job = Job {
-                            id: uuid::Uuid::new_v4().to_string(),
-                            name: name.into(),
-                            arguments,
-                            revision: bridge.hub.lock().unwrap().workspace.revision,
-                        };
-                        let job_id = job.id.clone();
+                        let job_id = uuid::Uuid::new_v4().to_string();
                         let (tx, rx) = mpsc::channel();
+                        let job_started = Instant::now();
                         {
                             let mut h = bridge.hub.lock().unwrap();
+                            let job = Job {
+                                id: job_id.clone(),
+                                name: name.into(),
+                                arguments,
+                                revision: h.workspace.revision,
+                                accepted_proposal: h.workspace.accepted_proposal.clone(),
+                            };
                             h.pending.insert(job.id.clone(), tx);
                             debug(format_args!(
                                 "wasm.job.queued tool={} revision={}",
@@ -932,16 +933,60 @@ fn run() -> Result<()> {
                             ));
                             h.queue.push_back(job);
                         }
-                        // Allow time for local WASM work, publication and read-back.
-                        // An outer timeout does not settle the publication outcome.
-                        let value = rx.recv_timeout(Duration::from_secs(3600));
-                        if value.is_err() {
-                            debug(format_args!("wasm.job.wait_failed tool={name}"));
+                        let completed = rx.recv_timeout(tool_timeout);
+                        if completed.is_err() {
+                            debug(format_args!(
+                                "wasm.job.wait_failed tool={name} wait_seconds={tool_timeout_seconds}"
+                            ));
                             let mut h = bridge.hub.lock().unwrap();
                             h.pending.remove(&job_id);
                             h.queue.retain(|j| j.id != job_id);
                         }
-                        let mut value=value.context(if bridge.common.is_some(){"Shared MCP request timed out; acceptance may be unknown. Reopen/reconcile the authoritative assembly before any retry; no automatic retry was performed"}else{"Local WASM client timed out; attach the browser client or check its console"})?;
+                        let Completion { proposal, result: mut value, .. } = completed.context(
+                            "Local WASM client timed out before reporting its result; attach the browser client or check its console",
+                        )?;
+                        if let Some(proposal) = proposal
+                            && value["isError"] != true
+                        {
+                            let timeout_message = if bridge.common.is_some() {
+                                "Shared MCP request timed out; acceptance may be unknown. Reopen/reconcile the authoritative assembly before any retry; no automatic retry was performed"
+                            } else {
+                                "Local MCP request timed out before saving its proposal"
+                            };
+                            let remaining = tool_timeout
+                                .checked_sub(job_started.elapsed())
+                                .filter(|time| !time.is_zero())
+                                .context("Local WASM client used the full tool deadline; proposal not submitted")?;
+                            let committed = runtime.block_on(async {
+                                tokio::time::timeout(
+                                    remaining,
+                                    commit_proposal(bridge, job_id, proposal),
+                                )
+                                .await
+                                .context(timeout_message)?
+                            });
+                            match committed {
+                                Ok(committed) => {
+                                    if let Some(receipt) = committed.shared_commit {
+                                        value["structuredContent"]["shared_commit"] =
+                                            receipt.clone();
+                                        value["structuredContent"]["shared_editing"] = json!(true);
+                                        if let Some(items) = value["content"].as_array_mut() {
+                                            items.insert(
+                                                0,
+                                                json!({"type":"text","text":receipt.to_string()}),
+                                            );
+                                        }
+                                    }
+                                    if let Some(warning) = committed.cache_warning
+                                        && let Some(items) = value["content"].as_array_mut()
+                                    {
+                                        items.insert(0, json!({"type":"text","text":warning}));
+                                    }
+                                }
+                                Err(error) => value = tool_error(error),
+                            }
+                        }
                         if name == "export_construction" && value["isError"] != true {
                             let path = bridge.hub.lock().unwrap().workspace.path.clone();
                             value["structuredContent"]["path"] = json!(path);
@@ -999,7 +1044,7 @@ fn run() -> Result<()> {
                             .is_ok_and(|value| value["isError"] != true),
                         begun.elapsed().as_millis()
                     ));
-                    Ok(response.unwrap_or_else(|e|json!({"content":[{"type":"text","text":format!("{e:#}")}],"isError":true})))
+                    Ok(response.unwrap_or_else(tool_error))
                 } else {
                     Err((-32602, format!("Unknown tool: {name}")))
                 }
@@ -1306,6 +1351,7 @@ fn start(runtime: &tokio::runtime::Handle, options: Options) -> Result<Ready> {
             workspace: Workspace {
                 scene,
                 revision: 0,
+                accepted_proposal: None,
                 path: path.clone(),
                 measurements,
             },
@@ -1326,7 +1372,7 @@ fn start(runtime: &tokio::runtime::Handle, options: Options) -> Result<Ready> {
     let address = listener.local_addr()?;
     listener.set_nonblocking(true)?;
     let app = Router::new()
-        .route("/api/local/workspace", get(workspace).put(update))
+        .route("/api/local/workspace", get(workspace))
         .route("/api/local/jobs/next", get(next_job))
         .route("/api/local/jobs/result", post(complete))
         .route("/api/local/parts/{name}", get(part))

@@ -22,7 +22,6 @@ s3://ergo/
     ground/blocks/<signature>/<east>_<north>.cbor
     cache/read-views/cell128-v1/<region-and-limits-hash>.cbor
     cache/read-loads/cell128-v1/<world-hash>/<0..63>.cbor
-    read-cache/metadata-cell128-v1/<world-id>/<00..15>.json
     users/<user-id>.json
     user-positions/<actor-hash>.json
     edit-pacing/<actor-hash>.json
@@ -78,9 +77,9 @@ per world, at most 32 MiB each, with seven-day freshness and conditional writes;
 capacity/collisions or storage failures can prevent saving new progress. Current
 permissions/history are rechecked before restore. See the [checkpoint contract](loading-and-cache.md#durable-browser-loading-checkpoints).
 
-`read-cache/metadata-cell128-v1` contains sixteen bounded UTF-8 JSON catalogue-cache slots
-per world. Each wraps revision/ETag/checksum and an encoded JSON response string.
-These are separate from gzip-CBOR geometry packets and from authoritative state.
+Construction summaries and spatial occupancy are
+[packed in the accepted world](object-store-formats.md#application-tree-paths-and-records).
+The catalogue does not use the geometry packet namespace.
 
 ## Canonical resources and reusable models
 

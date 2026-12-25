@@ -10,24 +10,34 @@ coordinates are X east, Y north, Z up; navigation has one physical-scale convers
   Movement follows the rendered view direction and uses continuous body-volume
   collision sweeps/sliding, without walk stepping or gravity.
 - **Walk:** up/down move, left/right turn, A/Z adjust speed, Space jumps.
-  Focus the canvas for keys. Walking steps up at most 3 vertical units and jumps
-  up to 12 units with metric gravity, collision/ceiling checks and landing.
-- **F:** fit; **N:** nearest construction; **Shift+F:** full screen; Esc exits.
-  Touch controls expose the same typed navigation actions.
+  Focus the canvas for keys; the outlined keycaps also work as touch controls.
+  Walking steps up at most one brick height. At the default eye height,
+  the navigation scale represents a 1.65 m eye: jumps rise 0.50 m and falls
+  follow Earth gravity with continuous platform and ceiling checks.
+  Camera sway follows actual steps and settles when you stop. It respects
+  reduced-motion preferences and does not move the collision body or GPS position.
+- **Full screen:** use the large button at the upper right of the view, or
+  press **Shift+F** with the canvas focused. Use the same button or **Esc** to
+  exit. **F** fits the view; **N** finds the nearest resident construction.
 
-Eye height is adjustable from 1 to 32 construction units. Unloaded cells block the
-whole moving body rather than allowing passage into unknown geometry.
+The icon controls in the left panel switch Orbit, Walk and Fly. **Go through
+walls** bypasses lateral brick collisions in Walk and brick collisions in Fly;
+the baseplate and unloaded-cell boundary still apply. Walking keeps gravity,
+jumping and vertical support checks. The top bar offers English, French and
+Spanish for map controls, sign-in and MCP installation. Render detail is at
+the bottom of the left panel, next to the workspace tools for viewing distance
+and walking eye height.
 
 ## Live camera GPS
 
-The viewport displays camera latitude/longitude to seven decimals, public storage
-cell and height Z. It updates from the actual eye, including orbit/pan/fly/walk,
-at roughly four UI updates per second. Height is a construction coordinate, not
-GPS altitude. This needs no device-location permission.
+The left panel displays GPS for the actual camera and a resident member of the
+selected construction, to seven decimals. Camera GPS updates at roughly four
+times per second; its tooltip includes cell address and height Z. **Go to GPS**
+accepts latitude and longitude or the device's current position. Only the
+device-position button requests browser geolocation permission.
 
-The sidebar's **Coordinate reference** is the fixed geographic origin used for
-conversion. It does not move with the camera. Signed-in position context is saved
-privately in S3 at most once per three seconds while changing, with a best-effort
+The fixed geographic origin does not move with the camera. Signed-in position
+context is saved privately in S3 at most once per three seconds while changing, with a best-effort
 keepalive flush on hiding/leaving the page. Per-session sequence numbers prevent
 late requests from overwriting a newer observation from that session.
 
@@ -38,25 +48,16 @@ their accepted absolute coordinates. See [agent placement](agent-shared-editing.
 
 ## Scrolling construction list
 
-Compact construction rows occupy a fixed-height scrolling zone on the left,
-immediately after World coordinates. The zone keeps its height as items/pages
-arrive; long names are truncated visually with the full name on hover. It is
-shorter on mobile. The list pages accepted assemblies in bounded batches. Scrolling near the end
-loads another page; Load more and Refresh list remain explicit controls. Requests
-are coalesced and repeated identities are deduplicated.
+The left list starts with the nearest occupied cells to the orbit target or,
+in Fly and Walk, the camera. Scroll near the end to load more. Distance is
+measured between cell coordinates, and constructions spanning multiple cells
+appear once. Name and date sort the closest 100; creator and recorded UTC date
+are available on hover. Historical assemblies without a recorded date sort
+last by date.
 
-Rows show the construction's creator, recorded UTC creation date/time and piece
-count. New assembly births capture server time and author attribution; renames
-and replacements retain them. Historical births identify their creator but did
-not record dates, so those rows say **Date unavailable**, not the last edit or
-migration date. Old headers can recover counts from at most 5,000 member rows;
-larger uncounted historical assemblies show an unavailable size until metadata is
-available. New headers store their exact count.
-
-The sort control orders loaded rows by name, author, creation time or size, with
-a reverse-order button. Name/author comparisons are case-insensitive; missing
-dates/sizes stay last. When further pages remain, **Sorts loaded constructions**
-makes the scope explicit. This does not claim a globally indexed whole-world sort.
+Submit **Search all constructions** to find a name or full ID across the world.
+The workbench filters packed catalogue pages locally. Click a result to jump to
+it. The refresh icon returns to the nearby list and resets its centre.
 
 Clicking a construction asks for one current member's bounded location hint,
 opens that shared region and focuses its resident assembly bounds. The world
@@ -69,7 +70,7 @@ membership still requests a server location and region. Region refreshes keep
 unchanged GPU prototypes instead of clearing every mesh buffer. See
 [loading and caching](loading-and-cache.md).
 
-After selecting a construction, **Download construction** exports its complete
+After selecting a construction, **Download** on the left exports its complete
 accepted assembly as self-contained LDraw/MPD or native Ergo JSON. It uses a
 revision-consistent authoring read, rather than downloading only the visible
 region. Workspace JSON/MPD actions separately export the current local workspace.
@@ -98,17 +99,10 @@ shared controls/collisions are in `client/src/navigation.rs` and `walking.rs`.
 
 ## Checking a walking route
 
-The compass rotates geographic north relative to the current camera heading in
-orbit, fly and walk modes. Fullscreen/mobile navigation buttons flow below the
-location/title; view tools occupy a separate right-hand column. Compass, nearest,
-attribution and render-status pills use one lower-right layout stack with an
-allocated compass area; short landscape viewports place the compass beside the
-pills. Browser regression checks cover eight compass headings in normal,
-fullscreen and mobile layouts. Keyboard focus
-uses a neutral thin indicator and an explicit focus label, with scroll-preserving
-canvas focus.
-The Orbit/Fly/Walk group sizes to its buttons, including in fullscreen, so its
-border does not leave an empty column on the right.
+The compass and required floor attribution occupy the lower right of the
+view. In full screen, the movement controls are at the upper left and the exit
+button stays at the upper right. Keyboard focus uses a thin outline without
+scrolling the canvas into a different position.
 
 `cargo run --locked -p ergo-client --example check_walk -- CONSTRUCTION ROUTE.json`
 loads a complete native construction and runs `walking::Walker` at 120 Hz, with

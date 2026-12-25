@@ -137,6 +137,7 @@ impl SharedWorlds {
         tx.remove(&root(1)).await?;
         tx.remove(&root(5)).await?;
         tx.remove(&OctreePath::new(vec![3, 2])?).await?;
+        cell_index::invalidate(&mut tx).await?;
         let mut meshes = BTreeMap::<ContentId, ergo_world::geometry::Mesh>::new();
         let mut blocks = BTreeSet::new();
         let (mut pieces, mut bytes) = (0usize, 0usize);
