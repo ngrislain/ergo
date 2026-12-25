@@ -9,9 +9,10 @@ from contextlib import contextmanager
 
 
 class Mcp:
-    def __init__(self, binary, workspace, url, token_file):
+    def __init__(self, binary, workspace, url, token_file, *, timeout=3900):
         self.binary = binary
         self.workspace = Path(workspace)
+        self.timeout = timeout
         command = [binary, '--workspace', str(workspace), '--headless']
         environment = os.environ.copy()
         if token_file:
@@ -33,7 +34,7 @@ class Mcp:
         request = {'jsonrpc': '2.0', 'id': self.sequence, 'method': method, 'params': params}
         self.process.stdin.write(json.dumps(request) + '\n')
         self.process.stdin.flush()
-        if not select.select([self.process.stdout], [], [], 3900)[0]:
+        if not select.select([self.process.stdout], [], [], self.timeout)[0]:
             raise RuntimeError('MCP timed out; no request has been automatically retried')
         line = self.process.stdout.readline()
         if not line:

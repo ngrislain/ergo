@@ -144,12 +144,16 @@ domain without first asking the server to stage the edit.
 
 `PATCH .../workspace/certification` submits `{edit,domain,proof}`.
 The domain lists the live affected members in stable assembly/local-ID order.
-The server independently checks complete domain coverage, geometry, the
-client's reactions, and permissions before the ordinary conditional commit.
-Proofs cover gravity and the required lateral cases. The client reads up to
-512 cells and 100,000 distinct bodies per edit, and proofs are limited to four
-million reactions. Incomplete reads, exceeded limits, and inconclusive local
-solves stop before the write. The bridge records a pending write immediately
+The client submits gravity and all required lateral cases. Before the conditional
+commit, the server independently checks complete domain coverage, geometry,
+permissions, and the proof's encoding. It checks all gravity witnesses and
+samples three lateral cases for every component using a fresh server-side
+selection. The audit records the zero-based selected indices as
+`validation.seeded_loads.checked_extreme_cases`; joint utilisation applies to
+the checked cases. See [the validation gate](validation-gates.md#request-to-accepted-commit).
+The client reads up to 512 cells and 100,000 distinct bodies per edit, and
+proofs are limited to four million reactions. Incomplete reads, exceeded limits,
+and inconclusive local solves stop before the write. The bridge records a pending write immediately
 before the certified PATCH. The old server-side draft request is removed;
 upgrade the server and native bridge together and reopen existing workspaces.
 

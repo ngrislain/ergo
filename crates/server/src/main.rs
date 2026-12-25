@@ -640,6 +640,30 @@ async fn main() -> Result<()> {
             .await?;
         return Ok(());
     }
+    if command.as_deref() == Some("shared-index-assemblies") {
+        let usage = "Usage: ergo-server shared-index-assemblies WORLD_ID [--check | --apply]";
+        let id = args.next().context(usage)?;
+        if id == "--help" {
+            println!(
+                "{usage}\nCheck the construction directory and spatial coverage (default), or backfill both atomically with --apply."
+            );
+            return Ok(());
+        }
+        let apply = match args.next().as_deref() {
+            None | Some("--check") => false,
+            Some("--apply") => true,
+            _ => anyhow::bail!("{usage}"),
+        };
+        anyhow::ensure!(args.next().is_none(), "{usage}");
+        let shared = shared::SharedWorlds::from_env(store)?;
+        let report = shared.index_assemblies(&id, apply).await?;
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        anyhow::ensure!(
+            report["fully_indexed"] == true,
+            "Construction directory or spatial coverage is incomplete"
+        );
+        return Ok(());
+    }
     let library = parts::Parts::bootstrap(&store).await?;
     if let Some(command) = command {
         let id = args.next().context("Expected a shared-world UUID")?;

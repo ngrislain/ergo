@@ -46,6 +46,7 @@ impl Assembly {
 struct Page {
     items: Vec<Assembly>,
     next: Option<String>,
+    revision: String,
 }
 #[derive(Deserialize)]
 struct Location {
@@ -56,14 +57,30 @@ struct Location {
 }
 
 pub(super) fn refresh(handle: Handle) {
-    load_page(handle, true);
+    let query = with_client(handle, |c| c.ui.common_query.get_untracked());
+    load_page(handle, true, query);
+}
+pub(super) fn search(handle: Handle, query: String) {
+    load_page(handle, true, query.trim().to_owned());
 }
 pub(super) fn more(handle: Handle) {
-    load_page(handle, false);
+    let query = with_client(handle, |c| c.ui.common_query.get_untracked());
+    load_page(handle, false, query);
 }
-fn load_page(handle: Handle, reset: bool) {
-    let Some((id, cursor, request)) = with_client(handle, |c| {
-        if c.ui.common_loading.get_untracked() {
+fn list_center(c: &Client) -> [i64; 3] {
+    c.renderer.as_ref().map_or([0; 3], |renderer| {
+        let position = if renderer.navigation.mode() == NavigationMode::Orbit {
+            renderer.target
+        } else {
+            renderer.eye()
+        };
+        BlockCoord::at(position).into()
+    })
+}
+
+fn load_page(handle: Handle, reset: bool, query: String) {
+    let Some((id, cursor, request, area, revision)) = with_client(handle, |c| {
+        if c.ui.common_loading.get_untracked() && !reset {
             return None;
         }
         let id = c.ui.common_world.get_untracked()?;
@@ -72,15 +89,46 @@ fn load_page(handle: Handle, reset: bool) {
         } else {
             Some(c.ui.common_more.get_untracked()?)
         };
+        let area = if query.is_empty() {
+            if reset {
+                Some(list_center(c))
+            } else {
+                c.ui.common_area.get_untracked()
+            }
+        } else {
+            None
+        };
+        let revision = if reset {
+            None
+        } else {
+            c.ui.common_revision.get_untracked()
+        };
+        if reset {
+            c.ui.common_query.set(query.clone());
+            c.ui.common_area.set(area);
+            c.ui.common_more.set(None);
+        }
         c.ui.common_loading.set(true);
         c.ui.common_error.set(None);
         c.common_request += 1;
-        Some((id, cursor, c.common_request))
+        Some((id, cursor, c.common_request, area, revision))
     }) else {
         return;
     };
     spawn_local(async move {
-        let mut url = format!("/api/shared-worlds/{id}/assemblies?limit=32");
+        let mut url = if let Some([x, y, z]) = area {
+            let mut url = format!("/api/shared-worlds/{id}/nearby-assemblies?x={x}&y={y}&z={z}");
+            if let Some(revision) = revision {
+                url.push_str(&format!("&revision={revision}"));
+            }
+            url
+        } else {
+            let mut url = format!("/api/shared-worlds/{id}/assemblies?limit=128");
+            if let Some(revision) = revision {
+                url.push_str(&format!("&revision={revision}"));
+            }
+            url
+        };
         if let Some(cursor) = cursor {
             url.push_str(&format!(
                 "&after={}",
@@ -89,7 +137,16 @@ fn load_page(handle: Handle, reset: bool) {
                     .unwrap_or_default()
             ));
         }
-        let result = json::<Page>(&url).await;
+        let result = json::<Page>(&url).await.map(|mut page| {
+            if !query.is_empty() {
+                let needle = query.to_lowercase();
+                page.items.retain(|item| {
+                    item.name.to_lowercase().contains(&needle)
+                        || item.id.eq_ignore_ascii_case(&query)
+                });
+            }
+            page
+        });
         let retry = with_client(handle, |c| {
             if c.common_request != request
                 || c.ui.common_world.get_untracked().as_deref() != Some(id.as_str())
@@ -100,12 +157,15 @@ fn load_page(handle: Handle, reset: bool) {
             match result {
                 Ok(page) => {
                     c.common_retry_ms = 5000;
+                    c.ui.common_revision.set(Some(page.revision));
                     if reset {
                         c.ui.common_assemblies.set(page.items);
                     } else {
                         c.ui.common_assemblies.update(|items| {
+                            let mut seen: std::collections::HashSet<_> =
+                                items.iter().map(|item| item.id.clone()).collect();
                             for item in page.items {
-                                if !items.iter().any(|old| old.id == item.id) {
+                                if seen.insert(item.id.clone()) {
                                     items.push(item);
                                 }
                             }
@@ -139,7 +199,7 @@ fn load_page(handle: Handle, reset: bool) {
                     && c.ui.common_world.get_untracked().as_deref() == Some(id.as_str())
                     && !c.ui.signing_out.get_untracked()
             }) {
-                load_page(handle, reset);
+                load_page(handle, reset, query);
             }
         }
     });
@@ -299,6 +359,21 @@ pub(super) fn download(handle: Handle, format: &str) {
 }
 
 pub(super) fn pump(handle: Handle) {
+    let recenter = with_client(handle, |c| {
+        c.shared.is_some()
+            && !c.ui.common_loading.get_untracked()
+            && !c.ui.navigating.get_untracked()
+            && c.ui.common_query.get_untracked().is_empty()
+            && c.ui.common_area.get_untracked().is_some_and(|center| {
+                list_center(c)
+                    .into_iter()
+                    .zip(center)
+                    .any(|(now, then)| now.abs_diff(then) > 1)
+            })
+    });
+    if recenter {
+        refresh(handle);
+    }
     let request = with_client(handle, |c| {
         let world = c.ui.common_world.get_untracked()?;
         if !c.ui.signed_in.get_untracked()
@@ -430,7 +505,6 @@ pub(super) fn pump(handle: Handle) {
                     let assembly = binding.assembly_id.clone();
                     c.common_binding = Some(binding);
                     c.ui.dirty.set(false);
-                    c.ui.editing_shared.set(true);
                     c.ui.message.set(
                         "Committed to the common world in S3 · author attribution recorded".into(),
                     );

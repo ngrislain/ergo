@@ -16,9 +16,18 @@ use serde::de::DeserializeOwned;
 pub(super) struct InputQuery {
     revision: ContentId,
     cells: Option<String>,
+    shards: Option<String>,
     members: Option<String>,
     births: Option<String>,
     rules: Option<ContentId>,
+}
+
+#[derive(Serialize)]
+struct ShardSelection<'a> {
+    coord: BlockCoord,
+    shards: &'a [u8],
+    poses: Vec<Pose>,
+    partial: bool,
 }
 
 pub(super) async fn read(
@@ -37,6 +46,10 @@ pub(super) async fn read(
         selected.into_iter().filter(|value| *value).count() <= 1,
         "Choose one certification input selector"
     );
+    ensure!(
+        q.shards.is_none() || q.cells.is_some(),
+        "Shards require one selected cell"
+    );
     let snapshot = snapshot(&s, &id, &h, Some(&q.revision)).await?;
     let result = async {
         if let Some(cells) = q.cells {
@@ -49,6 +62,25 @@ pub(super) async fn read(
                         <= (ergo_world::MAX_WORLD_COORD / ergo_world::BLOCK_SIZE) as u64 + 1),
                 "Invalid certification cell"
             );
+            if let Some(shards) = q.shards {
+                ensure!(coords.len() == 1, "Shards require one selected cell");
+                let shards: Vec<u8> = parse_batch(&shards, 256)?;
+                let coord = coords[0];
+                let mut poses = Vec::new();
+                bulk::read_shards(&snapshot, coord, &shards, |page| {
+                    extend_poses(&mut poses, page, MAX_DRAFT_BODIES)
+                })
+                .await?;
+                return response(
+                    &q.revision,
+                    ShardSelection {
+                        coord,
+                        shards: &shards,
+                        poses,
+                        partial: true,
+                    },
+                );
+            }
             let mut result = Vec::with_capacity(coords.len());
             let mut remaining = MAX_DRAFT_BODIES;
             for coord in coords {
@@ -86,16 +118,16 @@ pub(super) async fn read(
     Ok(result)
 }
 
-fn parse_batch<T: DeserializeOwned + Ord>(input: &str, max: usize) -> SharedResult<Vec<T>> {
-    ensure!(
-        input.len() <= 16 * 1024,
-        "Certification input selector is too large"
-    );
+pub(super) fn parse_batch<T: DeserializeOwned + Ord>(
+    input: &str,
+    max: usize,
+) -> SharedResult<Vec<T>> {
+    ensure!(input.len() <= 16 * 1024, "Index selector is too large");
     let batch: Vec<T> = serde_json::from_str(input).map_err(anyhow::Error::from)?;
     ensure!(
         (1..=max).contains(&batch.len())
             && batch.iter().collect::<BTreeSet<_>>().len() == batch.len(),
-        "Certification input batch must contain 1–{max} distinct entries"
+        "Index batch must contain 1–{max} distinct entries"
     );
     Ok(batch)
 }
@@ -144,12 +176,16 @@ fn pose(piece: Piece) -> Pose {
 }
 
 async fn read_birth(snapshot: &Snapshot, birth: ContentId) -> SharedResult<Pose> {
+    Ok(pose(read_piece(snapshot, birth).await?))
+}
+
+async fn read_piece(snapshot: &Snapshot, birth: ContentId) -> SharedResult<Piece> {
     let piece: Piece = snapshot
         .get_limited(&entity_path(3, &birth), 8192)
         .await?
         .ok_or_else(SharedError::missing)?;
     ensure!(piece.id == birth, "Certification piece identity mismatch");
-    Ok(pose(piece))
+    Ok(piece)
 }
 
 async fn read_member(snapshot: &Snapshot, member: Member) -> SharedResult<Pose> {
@@ -170,22 +206,48 @@ async fn read_member(snapshot: &Snapshot, member: Member) -> SharedResult<Pose> 
 async fn read_cell(snapshot: &Snapshot, coord: BlockCoord, limit: usize) -> SharedResult<Cell> {
     let mut poses = Vec::new();
     if !bulk::read_block(snapshot, coord, |page| {
-        if page.pieces.len() > limit.saturating_sub(poses.len()) {
-            return Err(SharedError::working_limit("certification cell batch"));
-        }
-        poses.extend(page.pieces.into_values().map(pose));
-        Ok(())
+        extend_poses(&mut poses, page, limit)
     })
     .await?
     {
-        let refs = rows::<spatial::SpatialRef>(snapshot, &block_path(coord), limit).await?;
-        poses = futures::stream::iter(refs)
-            .map(|(_, row)| read_birth(snapshot, row.piece))
-            .buffered(READ_CONCURRENCY)
-            .try_collect()
-            .await?;
+        let prefix = block_path(coord);
+        let mut after = None;
+        loop {
+            let page = snapshot
+                .scan_page_prefetched(&prefix, after.as_ref(), 256)
+                .await?;
+            if page.leaves.len() > limit.saturating_sub(poses.len()) {
+                return Err(SharedError::working_limit("certification cell batch"));
+            }
+            let mut pieces = futures::stream::iter(page.leaves)
+                .map(|(path, _)| async move {
+                    let id = spatial::reference_piece(&path, coord)?;
+                    let piece = read_piece(snapshot, id).await?;
+                    ensure!(
+                        piece.replicas.contains(&coord),
+                        "Certification spatial membership mismatch"
+                    );
+                    Ok::<_, SharedError>(pose(piece))
+                })
+                .buffered(READ_CONCURRENCY);
+            while let Some(piece) = pieces.try_next().await? {
+                poses.push(piece);
+            }
+            after = page.next;
+            if after.is_none() {
+                break;
+            }
+        }
     }
     Ok(Cell { coord, poses })
+}
+
+fn extend_poses(poses: &mut Vec<Pose>, page: bulk::Page, limit: usize) -> SharedResult<()> {
+    if page.pieces.len() > limit.saturating_sub(poses.len()) {
+        return Err(SharedError::working_limit("certification cell batch"));
+    }
+    poses.extend(page.pieces.into_values().map(pose));
+    Ok(())
 }
 
 async fn rows<T: DeserializeOwned + Serialize>(

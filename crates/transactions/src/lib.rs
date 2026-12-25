@@ -729,6 +729,21 @@ pub struct ScanPage {
 }
 
 impl Snapshot {
+    /// Walk a sparse directory in rank order. The rank returns conservative
+    /// minimum/maximum descendant scores, exact for leaves. Equal scores use
+    /// path order; a cursor resumes that order at the same revision and rank.
+    pub async fn scan_ranked(
+        &self,
+        region: &OctreePath,
+        after: Option<&OctreePath>,
+        limit: usize,
+        rank: impl Fn(&OctreePath) -> (u128, u128),
+    ) -> Result<ScanPage> {
+        Tree::new(self.repo.clone())
+            .scan_ranked(self.commit.root.as_ref(), region, after, limit, rank)
+            .await
+    }
+
     /// Logical-depth directory paging with bounded immutable-node lookahead.
     /// Returned rows and cursors match scan_level; payloads are never prefetched.
     pub async fn scan_level_prefetched(
@@ -761,6 +776,16 @@ impl Snapshot {
     }
     pub fn retained_from(&self) -> u64 {
         self.history.as_ref().map(|h| h.retained_from).unwrap_or(0)
+    }
+
+    /// Fingerprint a logical subtree without opening its application payloads.
+    /// Missing subtrees also have a version. The token is local to the path,
+    /// including replacement fences on its ancestors, rather than the head.
+    pub async fn subtree_version(&self, path: &OctreePath) -> Result<ContentId> {
+        let version = Tree::new(self.repo.clone())
+            .region(self.commit.root.as_ref(), path)
+            .await?;
+        Ok(ContentId::of(&canonical_cbor(&version)?))
     }
 
     pub async fn value_id(&self, path: &OctreePath) -> Result<Option<ContentId>> {
@@ -1263,6 +1288,40 @@ impl Transaction {
         Ok(Some(codec::decode(
             &self.tree.payload_limited(&id, limit).await?,
         )?))
+    }
+
+    /// Find the first packed leaf or vacant branch along `address` below
+    /// `prefix`, then observe that exact path. Routing through shared branches
+    /// does not make independent packed pages conflict.
+    pub async fn get_packed<T: DeserializeOwned>(
+        &mut self,
+        prefix: &OctreePath,
+        address: &OctreePath,
+        limit: usize,
+    ) -> Result<(OctreePath, Option<T>)> {
+        let suffix = address
+            .octants()
+            .strip_prefix(prefix.octants())
+            .ok_or(Error::InvalidCursor)?;
+        let mut path = prefix.clone();
+        for &octant in suffix {
+            match self.tree.get(self.working_root.as_ref(), &path).await {
+                Ok(value) => {
+                    self.observe(&path).await?;
+                    let value = match value {
+                        Some(id) => Some(codec::decode(
+                            &self.tree.payload_limited(&id, limit).await?,
+                        )?),
+                        None => None,
+                    };
+                    return Ok((path, value));
+                }
+                Err(Error::NotLeaf(_)) => path = path.child(octant)?,
+                Err(error) => return Err(error),
+            }
+        }
+        let value = self.get_limited(&path, limit).await?;
+        Ok((path, value))
     }
 
     /// A predicate read: changes anywhere under this region invalidate the transaction.

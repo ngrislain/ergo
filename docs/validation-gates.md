@@ -34,13 +34,17 @@ depends on the accepted revision, complete neighbours, frozen model, permissions
 and server resource limits.
 
 The [client-certified sparse edit protocol](paged-authoring.md#client-certified-sparse-edits)
-uses the same geometry gate. The server reconstructs the canonical contacts,
-joints, load cases and capacities, then checks the client's proof with
-[`WitnessVerifier`](../crates/world/src/equilibrium_verify.rs). Sparse compression
-evidence can use only canonical contact and ground columns. The complete proof
-must balance force and moment for every body and respect all contact and joint
-limits. The certified endpoint never substitutes a server solve for invalid or
-missing evidence.
+uses the same complete geometry gate. The server reconstructs canonical
+contacts, joints and capacities and checks the encoding of every submitted
+witness. Sparse compression evidence can use only canonical contact and
+ground columns. Once the complete proof has arrived, the server randomly
+chooses three distinct lateral extremes (or all if there are fewer). It uses
+[`WitnessVerifier`](../crates/world/src/equilibrium_verify.rs) to check gravity
+and the same selected lateral cases in every component. Each checked case
+must balance force and moment for every body and respect all contact and
+joint limits. An error confined to an unchecked lateral case can go undetected.
+Missing cases and failures in the checked cases reject the request without
+a server solve.
 
 When the constructive compression check cannot allocate the load, the native
 client can try a bounded solve using contact and ground reactions. It balances

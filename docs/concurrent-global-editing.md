@@ -23,7 +23,8 @@ Each world has a separate namespace and a `main` head. Root octants select:
 - `0`: versioned owner/region-grant policy.
 - `1`: adaptive spatial-reference octrees within cells, keyed by signed cell addresses.
 - `2`: small immutable world metadata: name, geographic origin, frozen model CID.
-- `3`: authoritative piece records, indexed by full SHA-256 piece IDs.
+- `3`: authoritative piece records indexed by full piece IDs, plus packed cell
+  geometry, neighbor rows and construction lookups.
 - `4`: paged authoring-assembly headers, membership, adjacency, and rule rows.
 - `5`: allocated-cell directory, addressed by the signed cell octree.
 - `6`: explicit global joint records; `7`: per-piece incident-joint directories.
@@ -89,9 +90,9 @@ The server does not load a whole world to discover an edit's dependencies:
    cell records. Fine queries traverse covered spatial prefixes and reuse
    observed pages in transaction-local disk scratch. Verify meshes within the
    operation budget and retain the bounds used by geometry checks.
-3. Stage piece changes and atomically maintain their authoritative records and
-   all original/destination cell references. Update assembly-local mappings for
-   deletion and validate changed rule references.
+3. Stage piece changes and atomically maintain their authoritative records,
+   original/destination cell references and construction occupancy. Update
+   assembly-local mappings for deletion and validate changed rule references.
 4. Observe a conservative swept footprint. Rediscover the **new** closure, starting
    with both old-domain and edited identities. Removing a support cannot omit its
    formerly supported neighbors simply because they are now disconnected.
@@ -218,11 +219,12 @@ directly. See [MCP setup and outcome handling](local-construction-mcp.md#publica
   responses are immutable-cacheable; the current-version URL requires revalidation.
 - `GET /api/shared-worlds/{id}/assemblies/{assembly}?revision=CID`: small paged-rule
   header; `/pages?revision=CID&kind=1&limit=64` reads bounded membership/rule rows.
-- `GET /api/shared-worlds/{id}/assemblies`: bounded header pages include exact
-  stored piece counts and immutable creation attribution/time where recorded.
-  Old births recover the actual creator without inventing a timestamp; legacy
-  count recovery is bounded to 5,000 membership rows per assembly. Browser sort
-  applies to loaded header pages, not a global geometry scan.
+- `GET /api/shared-worlds/{id}/assemblies`: bounded pages of live summaries from
+  the accepted construction index in S3. Pages include exact piece counts and
+  creation attribution/time where recorded. Mesh mappings are inline; no
+  membership, mesh payloads or geometry records are fetched on this path.
+  Browser sorting applies to loaded pages. Existing worlds require the
+  [construction-index backfill](storage-operations.md#construction-index-backfill).
 - `GET /api/shared-worlds/{id}/assemblies/{assembly}/export?format=ldraw|ergo`:
   complete revision-consistent construction attachment, with normal read
   permissions. MPD embeds resolved part geometry and uses standard LDraw units;

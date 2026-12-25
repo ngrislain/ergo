@@ -200,7 +200,7 @@ pub struct Piece {
     pub replicas: BTreeSet<BlockCoord>,
 }
 /// Server-owned creation attribution, retained across later edits.
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct Creation {
     pub created_by: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -5,11 +5,13 @@ macro_rules! ensure {
 }
 pub(crate) mod address;
 mod administration;
+mod assembly_index;
 mod authoring;
 mod authoring_groups;
 mod authoring_pages;
 mod bulk;
 pub(crate) mod catalog;
+mod cell_index;
 mod cell_lookup_cache;
 mod certification_input;
 mod edits;
@@ -369,6 +371,7 @@ impl SharedWorlds {
         };
         tx.put(&root(0), &policy).await?;
         tx.put(&root(2), &metadata).await?;
+        assembly_index::initialize(&mut tx).await?;
         tx.set_metadata(&Audit {
             actor: actor.into(),
             actor_name: self.actor_name(actor).await?,
@@ -581,7 +584,8 @@ impl SharedWorlds {
             elapsed_s = started.elapsed().as_secs(),
             "Checking bounded assembly import"
         );
-        ws.flush_rules(&BTreeSet::from([assembly.clone()])).await?;
+        ws.flush_rules(self, &BTreeSet::from([assembly.clone()]))
+            .await?;
         ergo_world::authoring::validate_neighbor_hints(
             neighbor_hints,
             &pieces.keys().copied().collect(),
@@ -648,6 +652,7 @@ impl SharedWorlds {
         let mut old = BTreeMap::new();
         let mut seeds = BTreeSet::new();
         let mut rule_changes = BTreeMap::new();
+        let mut removed_members = BTreeMap::new();
         for edit in &request.pieces {
             ensure!(!old.contains_key(&edit.id), "Duplicate piece mutation");
             let piece = ws.piece(&edit.id).await?.ok_or_else(SharedError::missing)?;
@@ -729,6 +734,9 @@ impl SharedWorlds {
                     ws.rules(&previous.assembly).await?.as_ref().clone()
                 } else {
                     ws.remove_member(previous).await?;
+                    *removed_members
+                        .entry(previous.assembly.clone())
+                        .or_default() += 1;
                     ws.replace(Some(previous), None).await?;
                     continue;
                 };
@@ -741,7 +749,11 @@ impl SharedWorlds {
         for (_, rules) in rule_changes {
             ws.stage_rules(rules)?;
         }
-        ws.flush_rules(&assemblies).await?;
+        ws.flush_rules(self, &assemblies).await?;
+        for (assembly, removed) in removed_members {
+            assembly_index::remove_members(&mut ws.tx, &assembly, removed, self.limits.bytes)
+                .await?;
+        }
         seeds.extend(before);
         ws.reset_dependencies()?;
         let affected = ws.discover(&seeds).await?;
@@ -777,6 +789,7 @@ impl SharedWorlds {
         mut ws: Working,
     ) -> SharedResult<Prepared> {
         ws.flush_bulk().await?;
+        ws.flush_cell_index().await?;
         let audit = Audit {
             actor: actor.into(),
             actor_name: self.actor_name(actor).await?,
@@ -918,6 +931,14 @@ pub fn routes() -> Router<AppState> {
         .route("/api/common-world/locate", get(authoring::locate))
         .route("/api/shared-worlds/{id}", get(head))
         .route("/api/shared-worlds/{id}/view", get(view::view))
+        .route(
+            "/api/shared-worlds/{id}/spatial-index",
+            get(cell_index::read),
+        )
+        .route(
+            "/api/shared-worlds/{id}/nearby-assemblies",
+            get(cell_index::nearby),
+        )
         .route(
             "/api/shared-worlds/{id}/certification-input",
             get(certification_input::read),

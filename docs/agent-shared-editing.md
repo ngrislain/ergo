@@ -238,8 +238,9 @@ The edit response still reports the server's structural validation.
 With indexed certification, the native MCP bridge reads
 [packed cells and rules](paged-authoring.md#client-certified-sparse-edits),
 finds the affected domain and computes its proof locally. The server verifies
-domain coverage and the proof on submission. If local certification fails, the
-bridge keeps the accepted revision and does not send a publication request.
+domain coverage and checks gravity plus a random subset of the lateral loads on
+submission. If local certification fails, the bridge keeps the accepted
+revision and does not send a publication request.
 
 - Invalid MCP edits restore the preceding accepted cache; no successful shared
   mutation is reported. The browser can retain a clearly labeled **Preview only**

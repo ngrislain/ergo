@@ -1,4 +1,6 @@
-use super::{READ_CONCURRENCY, SharedError, SharedResult, address::entity_path, model::*};
+use super::{
+    READ_CONCURRENCY, SharedError, SharedResult, SharedWorlds, address::entity_path, model::*,
+};
 use anyhow::Context;
 use ergo_transactions::spill::SpillMap;
 use ergo_transactions::{ContentId, OctreePath, Transaction, canonical_cbor};
@@ -33,6 +35,7 @@ pub struct Working {
     mesh_bounds: BTreeMap<ContentId, MeshBounds>,
     spatial_refs: SpillMap<ContentId, super::spatial::SpatialRef>,
     bulk: super::bulk::Updates,
+    cell_index: super::cell_index::Changes,
     pub regions: BTreeSet<OctreePath>,
     pub new_blocks: BTreeSet<BlockCoord>,
     pub loaded_bytes: usize,
@@ -148,6 +151,7 @@ impl Working {
             mesh_bounds: BTreeMap::new(),
             spatial_refs,
             bulk: Default::default(),
+            cell_index: Default::default(),
             regions: BTreeSet::new(),
             new_blocks: BTreeSet::new(),
             loaded_bytes: 0,
@@ -464,6 +468,7 @@ impl Working {
         }
         self.replace_spatial(old, new.as_ref()).await?;
         self.bulk.replace(&mut self.tx, old, new.as_ref()).await?;
+        self.cell_index.replace(old, new.as_ref())?;
         if let Some(piece) = &new {
             self.tx.put(&entity_path(3, &id), piece).await?;
         } else {
@@ -480,6 +485,9 @@ impl Working {
     }
     pub(super) async fn flush_bulk(&mut self) -> SharedResult<()> {
         self.bulk.flush(&mut self.tx).await
+    }
+    pub(super) async fn flush_cell_index(&mut self) -> SharedResult<()> {
+        self.cell_index.flush(&mut self.tx).await
     }
     pub async fn discover(
         &mut self,
@@ -774,15 +782,19 @@ impl Working {
             use ergo_world::validation;
             // All masses, contacts and joint capacities are derived from the
             // frozen server-owned model. A proof supplies only reaction values.
+            let client_proof = proof.is_some();
             let mut report = match proof {
                 Some(proof) => validation::verify_publication(
                     &input, &mut constraints, model.tolerances, &model.measurements, &mut workspace, &proof,
+                    || uuid::Uuid::new_v4().as_u128(),
                 )?,
                 None => validation::validate_constraints_with_workspace(
                     &input, &mut constraints, model.tolerances, &model.measurements, &mut workspace,
                 )?,
             };
-            report.physical_calibration = if report.joint_strength_required == Some(false) {
+            report.physical_calibration = if client_proof {
+                "Frozen server-owned model and capacities; gravity and sampled lateral loads independently checked on every affected component; disclosed bearing traction; no simulation"
+            } else if report.joint_strength_required == Some(false) {
                 "Frozen model, sourced masses and nominal bounds; gravity and seeded lateral loads certified with zero joint wrench and disclosed bearing traction; no simulation"
             } else { "Frozen server-owned measurement/model version; gravity and seeded lateral loads certified on the complete affected domain with measured or reviewed-estimate connector capacities and disclosed bearing traction; no simulation" }.into();
             Ok(report)
@@ -903,15 +915,16 @@ impl Working {
         }
         Ok(ValidationDraft { input, constraints })
     }
-    pub async fn flush_rules(&mut self, assemblies: &BTreeSet<ContentId>) -> SharedResult<()> {
+    pub async fn flush_rules(
+        &mut self,
+        service: &SharedWorlds,
+        assemblies: &BTreeSet<ContentId>,
+    ) -> SharedResult<()> {
         for id in assemblies {
             let rules = self.rules[id].clone();
-            super::paged::write_changes(
-                &mut self.tx,
-                self.stored_rules.get(id).map(Arc::as_ref),
-                &rules,
-            )
-            .await?;
+            let previous = self.stored_rules.get(id).map(Arc::as_ref);
+            super::paged::write_changes(&mut self.tx, previous, &rules).await?;
+            super::assembly_index::update(service, &mut self.tx, previous, &rules).await?;
             self.stored_rules.insert(id.clone(), rules);
         }
         Ok(())

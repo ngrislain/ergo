@@ -50,3 +50,64 @@
   .browser .construction-list{height:144px;min-height:144px;max-height:144px;margin-top:0}
   .construction-list-actions .text-button{font-size:10px}
 }
+
+/* Map workbench: a compact control rail, with the map given the remaining area. */
+.app-header.map-header{height:56px;padding:0 clamp(12px,2vw,24px)}
+.map-header .brand{font-size:25px;gap:7px}
+.map-header .header-actions{gap:8px}
+.map-header .map-language,.map-panel select,.map-search input{
+  color:#334b61;background:#fff;border:1px solid #d9e3eb;border-radius:5px;padding:6px 8px;min-width:0
+}
+.map-header .map-action,.map-panel .map-action{
+  min-height:34px;padding:5px 9px;background:white;border:1px solid #d9e3eb;font-size:12px
+}
+.map-header .map-action:hover,.map-panel .map-action:hover{background:#eef5f8}
+.workbench.map-workbench{display:grid;grid-template-columns:minmax(234px,264px) minmax(0,1fr);height:calc(100dvh - 56px);min-height:0}
+.map-workbench .viewport-area{height:auto;min-height:0}
+.left-dock.map-panel{display:flex;flex-direction:column;max-height:none;min-height:0;overflow:auto}
+.map-panel .map-position,.map-panel .map-detail,.map-panel .browser{padding:12px}
+.map-position{display:grid;gap:10px;border-bottom:1px solid var(--line)}
+.map-modes{display:flex;align-items:center;gap:5px}
+.map-modes button,.through-walls{height:38px;display:inline-flex;align-items:center;justify-content:center;gap:5px;padding:0 9px;border:1px solid #d9e3eb;border-radius:5px;background:white;color:#365c75}
+.map-modes button.active{border-color:#8cacc4;background:#e0edf6;color:#22394b}
+.map-modes svg{width:19px;height:19px}
+.through-walls input{margin:0;accent-color:#365c75}
+.map-gps{display:grid;gap:3px;font-size:11px;color:#607887;font-variant-numeric:tabular-nums}
+.map-gps p{display:flex;align-items:baseline;gap:7px;justify-content:space-between}
+.map-gps strong{font-size:10px;font-weight:550;color:#365c75;white-space:nowrap}
+.map-goto{justify-self:start}
+.map-panel .browser{display:flex;flex:1;flex-direction:column;gap:8px;min-height:0}
+.map-panel .browser>.section-heading{display:flex}
+.map-panel .browser>.world-list:empty{display:none}
+.map-search{display:flex;gap:5px}
+.map-search input{flex:1;width:100%;font-size:12px}
+.map-panel .construction-sort{margin:0}
+.map-panel .browser .construction-list{flex:1;min-height:75px;height:0;max-height:none;margin:0}
+.map-panel .browser .construction-list .world-item{gap:3px;padding:5px 7px;border-radius:4px;min-width:0}
+.map-panel .construction-export{display:flex;justify-content:space-between;gap:5px;margin:0}
+.map-detail{display:flex;align-items:center;justify-content:flex-end;gap:7px;border-top:1px solid var(--line);font-size:12px}
+.fullscreen-toggle{
+  position:absolute;top:14px;right:14px;z-index:2;min-height:44px;padding:0 14px;
+  display:flex;align-items:center;gap:7px;border:1px solid #8098a9;border-radius:6px;
+  background:#fff;color:#22394b;font-size:13px;font-weight:650
+}
+.fullscreen-toggle span{font-size:21px}
+.fullscreen-toggle:hover{background:#e0edf6}
+.fullscreen-navigation{position:absolute;top:14px;left:14px;z-index:2}
+.map-workbench .movement-pad button{
+  color:#294256;background:transparent;border:1px solid #688093;border-radius:4px;
+  box-shadow:0 0 0 1px #ffffffa8;min-height:30px;padding:0
+}
+.map-workbench .movement-pad button:hover,.map-workbench .movement-pad button:active{background:#ffffffd9}
+.movement-pad kbd{font:650 14px/1 system-ui,sans-serif}
+.status-bar.map-visually-hidden{position:absolute;width:1px;height:1px;padding:0;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
+@media(max-width:560px){
+  .workbench.map-workbench{grid-template-columns:minmax(0,1fr);grid-template-rows:minmax(0,44%) minmax(0,56%)}
+  .map-panel .map-position,.map-panel .map-detail,.map-panel .browser{padding:7px 12px}
+  .map-panel .map-position{grid-template-columns:minmax(0,1fr) auto;gap:4px 8px}
+  .map-position .map-gps{grid-row:2;grid-column:1/-1}
+  .map-gps p{justify-content:flex-start}
+  .map-panel .browser .construction-list{min-height:48px}
+  .map-header .header-actions{gap:4px}
+  .map-header .map-action,.map-header .map-language{font-size:11px;padding-inline:5px}
+}

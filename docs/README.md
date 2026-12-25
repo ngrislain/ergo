@@ -31,7 +31,7 @@ designs live in `todo/` and are indexed by [TODO.md](../TODO.md).
 - [S3 organization](object-store-layout.md)
 - [Every persisted record family](object-store-formats.md)
 - [Illustrated S3 layout, edit lifecycle, and coarse reads with local indexing](persistence-indexing.md)
-  includes packed cell reads and projection backfill.
+  includes packed cell reads, spatial construction search and per-cell Merkle revalidation.
 - [128-stud cells, atomic migration and incompatible-cache deletion](cells-and-migration.md)
 - [Shared-world protocol](concurrent-global-editing.md)
 - [Transactional CBOR library](transactional-storage.md)

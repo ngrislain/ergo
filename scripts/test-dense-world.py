@@ -185,7 +185,7 @@ def main():
                         expect(page.locator('.loading-panel')).to_be_hidden(timeout=15000)
                         canvas=page.locator('#world-canvas')
                         expect(canvas).to_have_attribute('data-resident-radius','10')
-                        expect(page.locator('label[for="fog-distance"] span')).to_have_text('896 studs')
+                        expect(canvas).to_have_attribute('data-fog-distance','896')
                         quality=page.get_by_role('combobox',name='Render detail',exact=True)
                         expect(quality).to_have_value('auto')
                         shadow_counts=canvas.get_attribute('data-shadow-lod-counts')

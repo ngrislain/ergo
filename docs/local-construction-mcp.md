@@ -402,13 +402,20 @@ they never grant offline access or authorize a commit. Browser regions use
 the separate [durable preparation checkpoints](loading-and-cache.md#durable-browser-loading-checkpoints).
 
 HTTP requests for workspace manifests and pages use the ordinary 300-second
-deadline. GET `view`, `download`, `export`, and the workspace PATCH that commits
-an assembly edit use a 3,600-second deadline. Explicit
-`ERGO_MCP_HTTP_TIMEOUT_SECONDS` accepts 1–3,600 and overrides both. A queued
-WASM/MCP job allows 3,600 seconds for local work and remote phases together.
-Configure the host MCP execution timeout to at least 3,900,000 ms. The stdio
-reader can answer `ping` during a tool call while its eight-request queue has
-room. Workspace tools execute in input order. Use a separate HTTPS connection
+deadline. GET `view`, `download`, `export`, and the PATCH that commits a
+certified sparse edit use a 3,600-second deadline. Explicit
+`ERGO_MCP_HTTP_TIMEOUT_SECONDS` accepts 1–3,600 and overrides both.
+
+The WASM client sends the tool result and proposed snapshot back to the native
+bridge before proof generation starts. The bridge calculates the proof, submits
+it and returns the publication result over stdio even if the browser disconnects
+after that handoff. A queued MCP job defaults to 3,600 seconds for local and
+remote phases together. For large edits, set `ERGO_MCP_TOOL_TIMEOUT_SECONDS`
+(1–10,800) to budget for indexed reads, proof generation, submission and
+read-back. This does not extend any individual HTTP request or the server
+deadline. Configure the host timeout above the chosen tool timeout (at least
+3,900,000 ms by default). The stdio reader can answer `ping` while its
+eight-request queue has room. Workspace tools execute in input order. Use a separate HTTPS connection
 for manifest and piece read-back while a shared edit occupies the bridge.
 Confirm the original outcome before another mutation. The bridge never retries
 publication automatically.

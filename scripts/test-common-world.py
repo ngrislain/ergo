@@ -88,7 +88,8 @@ with tempfile.TemporaryDirectory(prefix="ergo-common-") as directory:
         second=mcp.call("place_brick",part="3003",color=1,min_corner=[12,8,0])
         receipt=second["structuredContent"]["shared_commit"]
         assert receipt["assembly_id"]==assembly and "2" in receipt["pieces"]
-        assert receipt["audit"]["validation"]["method"].startswith("verified client "), receipt
+        assert receipt["audit"]["validation"]["method"].startswith("sampled client "), receipt
+        assert len(receipt["audit"]["validation"]["seeded_loads"]["checked_extreme_cases"])==3
         assert helpers.http(url+f"/api/shared-worlds/{head['id']}/pieces/{birth}",token=tokens["alice"])[1]["id"]==birth
         revision=receipt["accepted_revision"]
         assert mcp.call("place_brick",part="3003",color=4,min_corner=[8,8,0])["isError"]
@@ -148,12 +149,11 @@ with tempfile.TemporaryDirectory(prefix="ergo-common-") as directory:
             print("MCP shared commits/conflicts passed; checking public browser and handoff",flush=True)
             browser=p.chromium.launch(channel="chrome",headless=True,args=["--enable-unsafe-swiftshader"])
             guest=browser.new_page(viewport={"width":1440,"height":950})
-            guest.goto(url)
-            expect(guest.locator("h1")).to_have_text("Ergo Sandbox",timeout=30000)
-            expect(guest.get_by_role("link",name="Sign in with Google")).to_be_visible()
+            guest.goto(url+'/app',wait_until='domcontentloaded')
+            expect(guest.get_by_role("link",name="Ergo",exact=True)).to_be_visible(timeout=30000)
+            expect(guest.get_by_role("link",name="Sign in",exact=True)).to_be_visible()
             guest.locator(f'[data-assembly-id="{assembly}"]').click(timeout=30000)
             expect(guest.locator(".status-message")).to_contain_text(re.compile(r"Shared-world region loaded|Focused resident construction"),timeout=30000)
-            expect(guest.locator("h1")).to_have_text("Ergo Sandbox")
             expect(guest.locator(".status-bar")).to_contain_text("4 bricks")
             assert int(guest.locator('#world-canvas').get_attribute('data-resident-radius'))>=5
             resident_requests=[];guest.on('request',lambda request:resident_requests.append(request.url))
@@ -161,29 +161,26 @@ with tempfile.TemporaryDirectory(prefix="ergo-common-") as directory:
             expect(guest.locator('.status-message')).to_contain_text('Focused resident construction')
             assert not any('/view?' in request or request.endswith('/location') for request in resident_requests),'Resident focus must reuse geometry without a region/location request'
             selected=guest.locator(f'[data-assembly-id="{assembly}"]')
-            expect(selected.locator('.construction-author')).to_have_text('Alice Builder')
-            expect(selected.locator('.construction-date')).to_have_text(re.compile(r'\d{4}-\d{2}-\d{2}'))
-            expect(selected.locator('.construction-size')).to_have_text('3')
-            for key in ['name','author','date','size']:
-                guest.get_by_label('Sort constructions',exact=True).select_option(key)
-                expect(guest.get_by_label('Sort constructions',exact=True)).to_have_value(key)
-            sizes=[int(s.replace(',','')) for s in guest.locator('.construction-size').all_text_contents()]
-            assert sizes==sorted(sizes,reverse=True)
+            expect(selected).to_have_attribute('title',re.compile(r'Alice Builder · \d{4}-\d{2}-\d{2}'))
+            sort=guest.get_by_label('Sort constructions',exact=True)
+            for key in ['name','date','distance']:
+                sort.select_option(key)
+                expect(sort).to_have_value(key)
             with guest.expect_download() as captured:
-                guest.get_by_role('button',name='Download construction',exact=True).click()
+                guest.get_by_role('button',name='Download',exact=True).click()
             download=captured.value;text=pathlib.Path(download.path()).read_text()
             assert download.suggested_filename.endswith('.mpd') and text.startswith('0 FILE construction.ldr')
             assert sum(line.startswith('1 ') for line in text.splitlines())==3
             assert '0 FILE 3003.dat' in text
             guest.get_by_label('Construction export format',exact=True).select_option('ergo')
             with guest.expect_download() as captured:
-                guest.get_by_role('button',name='Download construction',exact=True).click()
+                guest.get_by_role('button',name='Download',exact=True).click()
             native=json.loads(pathlib.Path(captured.value.path()).read_text())
             assert native['format']=='ergo-construction-1' and len(native['pieces'])==3
             short_list_height=guest.locator(".construction-list").evaluate("el=>el.clientHeight")
-            assert guest.locator(".world-coordinates").bounding_box()['y']<guest.locator(".browser").bounding_box()['y']
-            guest.get_by_role('link',name='Edit with MCP / API',exact=True).click()
-            guest.wait_for_url(url+'/login#connect')
+            assert guest.locator(".map-gps").bounding_box()['y']<guest.locator(".construction-list").bounding_box()['y']
+            guest.get_by_role('button',name='Install MCP',exact=True).click()
+            guest.wait_for_url(re.compile(r"/login\?x=.*#connect$"))
             expect(guest.get_by_role('link',name='Continue with Google',exact=True)).to_be_visible()
             expect(guest.get_by_role('button',name='Generate access token',exact=True)).to_be_disabled()
             guest.close()
@@ -191,8 +188,8 @@ with tempfile.TemporaryDirectory(prefix="ergo-common-") as directory:
             context.add_cookies([{"name":"ergo_session","value":helpers.signed_session("alice"),"url":url,"httpOnly":True}])
             page=context.new_page()
             page.goto(url+'/app')
-            page.get_by_role('link',name='Edit with MCP / API',exact=True).click(timeout=30000)
-            page.wait_for_url(url+'/login#connect')
+            page.get_by_role('button',name='Install MCP',exact=True).click(timeout=30000)
+            page.wait_for_url(re.compile(r"/login\?x=.*#connect$"))
             page.get_by_role('button',name='Generate access token',exact=True).click()
             token_field=page.get_by_role('textbox',name='MCP and API token',exact=True)
             expect(token_field).to_be_visible()
@@ -200,10 +197,8 @@ with tempfile.TemporaryDirectory(prefix="ergo-common-") as directory:
             allowance=context.request.get(url+'/api/shared-worlds/allowance',headers={'Authorization':'Bearer '+ui_token})
             assert allowance.status==200 and allowance.json()['actor']=='alice'
             # Exercise scrolling pagination without creating fake accepted objects.
-            actual=helpers.http(url+f"/api/shared-worlds/{head['id']}/assemblies?limit=32")[1]
-            # Older catalogue payloads without exact sizes take the safe server
-            # location path rather than assuming resident geometry is complete.
-            legacy_items=[{**item,'piece_count':None} for item in actual['items']]
+            actual=helpers.http(url+f"/api/shared-worlds/{head['id']}/nearby-assemblies?x=0&y=0&z=0")[1]
+            # Without an explicit residence claim, go through the safe location path.
             def legacy_view(route):
                 response=route.fetch(url=route.request.url.replace('&format=cbor',''))
                 value=response.json();value.pop('fully_resident_assemblies',None)
@@ -212,12 +207,13 @@ with tempfile.TemporaryDirectory(prefix="ergo-common-") as directory:
             copies=[{"id":f"{1000+i:064x}","name":f"Navigation fixture {i}"} for i in range(40)]
             def list_page(route):
                 following="after=" in route.request.url
-                value={"items":copies[30:] if following else legacy_items+copies[:30],
+                value={"items":copies[30:] if following else actual['items']+copies[:30],
                        "next":None if following else "7/0","revision":actual["revision"]}
                 route.fulfill(status=200,content_type="application/json",body=json.dumps(value))
+            page.route("**/nearby-assemblies?*",list_page)
             page.route("**/assemblies?*",list_page)
             requested=[];page.on("request",lambda request:requested.append(request.url))
-            page.goto(url)
+            page.goto(url+'/app',wait_until='domcontentloaded')
             expect(page.get_by_role('button',name='Sign out',exact=True)).to_be_visible(timeout=30000)
             expect(page.locator(".construction-list .world-item")).to_have_count(32,timeout=30000)
             panel=page.locator(".construction-list")
@@ -229,27 +225,30 @@ with tempfile.TemporaryDirectory(prefix="ergo-common-") as directory:
             names=page.locator('.construction-list .world-item strong').all_text_contents()
             assert names==sorted(names,key=str.lower)
             assert panel.evaluate("el=>el.clientHeight")==short_list_height,"Pagination must stay inside the fixed-height zone"
+            search=page.get_by_role('searchbox',name='Search all constructions')
+            search.fill('Navigation fixture 39')
+            search.press('Enter')
+            expect(panel.locator('.world-item')).to_have_text(['Navigation fixture 39'])
+            page.get_by_role('button',name='Refresh nearby',exact=True).click()
+            expect(page.locator(f'[data-assembly-id="{assembly}"]')).to_be_enabled()
             panel.evaluate("el=>el.scrollTop=0")
             with page.expect_response(lambda response:'/view?' in response.url and 'status=true' not in response.url):
                 with page.expect_request('**/location'):
                     page.locator(f'[data-assembly-id="{assembly}"]').click()
             expect(page.locator('.loading-panel')).not_to_be_visible(timeout=30000)
             expect(page.locator(".status-message")).to_contain_text("Shared-world region loaded",timeout=30000)
-            expect(page.locator("h1")).to_have_text("Ergo Sandbox")
             expect(page.locator(".status-bar")).to_contain_text("4 bricks")
             assert any(request.endswith("/location") for request in requested)
             assert not any("/workspace" in request for request in requested),"Browsing must not open an isolated editable scene"
-            gps=page.locator(".camera-gps strong")
+            gps=page.locator(".map-gps [data-latitude]")
             expect(gps).to_have_attribute("data-latitude",re.compile(r".+"))
-            origin=page.locator(".reference-origin strong").inner_text()
             before=(gps.get_attribute("data-latitude"),gps.get_attribute("data-longitude"))
             page.get_by_role("button",name="Walk",exact=True).click()
             canvas=page.locator("#world-canvas");canvas.focus()
             page.keyboard.down("ArrowUp")
-            page.wait_for_function("old=>{const e=document.querySelector('.camera-gps strong');return e.dataset.latitude!==old[0]||e.dataset.longitude!==old[1]}",arg=before)
+            page.wait_for_function("old=>{const e=document.querySelector('.map-gps [data-latitude]');return e.dataset.latitude!==old[0]||e.dataset.longitude!==old[1]}",arg=before)
             page.keyboard.up("ArrowUp")
-            assert page.locator(".reference-origin strong").inner_text()==origin,"The coordinate reference must not follow the camera"
-            page.wait_for_function("()=>{const p=JSON.parse(document.querySelector('#world-canvas').dataset.cameraPosition);const e=document.querySelector('.camera-gps strong');return Math.abs(Number(e.dataset.latitude)-(48.8566+p[1]/(3600*128)))<1e-10&&Math.abs(Number(e.dataset.longitude)-(2.3522+p[0]/(3600*128)))<1e-10}")
+            page.wait_for_function("()=>{const p=JSON.parse(document.querySelector('#world-canvas').dataset.cameraPosition);const e=document.querySelector('.map-gps [data-latitude]');return Math.abs(Number(e.dataset.latitude)-(48.8566+p[1]/(3600*128)))<1e-10&&Math.abs(Number(e.dataset.longitude)-(2.3522+p[0]/(3600*128)))<1e-10}")
             page.evaluate("dispatchEvent(new PageTransitionEvent('pagehide'))")
             for _ in range(100):
                 status,saved=helpers.http(url+"/api/user-position",token=tokens["alice"])
@@ -260,7 +259,7 @@ with tempfile.TemporaryDirectory(prefix="ergo-common-") as directory:
             assert position["position"]["context"]["world_id"]==head["id"]
             assert position["ground_position_world"][2]==0 and position["model_transform"][2][3]==0
             assert bob.call("get_user_position")["structuredContent"]["position"] is None,"Other users' positions must remain private"
-            page.get_by_role("button",name="Edit here with an agent").click()
+            page.get_by_role("button",name="Install MCP",exact=True).click()
             page.wait_for_url(re.compile(r"/login\?x=.*#connect"))
             configuration=json.loads(page.locator(".connection-code").first.inner_text())
             assert configuration["mcpServers"]["ergo"]["env"]["ERGO_SHARED_ASSEMBLY_ID"]==assembly

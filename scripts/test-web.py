@@ -30,8 +30,8 @@ def assert_status_overlay_separation(page):
     }"""),"Compass arrow/label must clear every lower-right pill at every heading"
 
 def assert_navigation_box_fits_buttons(page):
-    assert page.locator('.mobile-navigation').evaluate("""el=>{
-        const box=el.getBoundingClientRect();const buttons=[...el.querySelectorAll('button')].map(b=>b.getBoundingClientRect());
+    assert page.locator('.fullscreen-navigation .map-modes').evaluate("""el=>{
+        const box=el.getBoundingClientRect();const buttons=[...el.children].map(b=>b.getBoundingClientRect());
         return Math.abs(box.right-Math.max(...buttons.map(b=>b.right)))<=3 && Math.abs(box.left-Math.min(...buttons.map(b=>b.left)))<=3;
     }"""),"Fullscreen navigation must not have an empty right-hand column"
 
@@ -56,7 +56,7 @@ def main():
         page.on("response", lambda response: cached.append(response.url)
                 if response.from_service_worker and "x-ergo-bytes" in response.headers else None)
         # The root is a login/setup landing page, not an anonymous workbench.
-        page.goto(args.url)
+        page.goto(args.url + "/login#connect")
         expect(page.get_by_role("heading", name="Sign in to your sandbox.", exact=True)).to_be_visible(timeout=30000)
         expect(page.get_by_role("button", name="Generate access token", exact=True)).to_be_enabled()
         page.screenshot(path=str(artifacts / "landing-desktop.png"), full_page=True)
@@ -89,16 +89,29 @@ def main():
         expect(page.get_by_role("button", name="Generate access token", exact=True)).to_be_disabled()
         page.unroute("**/api/auth/me")
         page.goto(args.url + "/app")
-        page.wait_for_load_state("networkidle")
         expect(page.locator(".status-message")).to_contain_text("Construction loaded", timeout=30000)
         expect(page.locator("#world-canvas")).to_be_visible()
-        expect(page.get_by_role("button",name="＋ Import construction",exact=True)).to_have_count(1)
-        expect(page.get_by_role("button",name="＋ Import from Studio",exact=True)).to_have_count(0)
+        expect(page.locator(".right-dock")).to_have_count(0)
+        expect(page.get_by_role("button",name="Install MCP",exact=True)).to_be_visible()
+        tools = page.locator("#local-tools")
+
+        def open_tools():
+            if not tools.is_visible():
+                page.get_by_role("button", name="Workspace tools", exact=True).click()
+
+        def close_tools():
+            tools.get_by_role("button", name="Close", exact=True).click()
+
+        open_tools()
+        expect(tools.get_by_role("button", name="Import construction", exact=True)).to_have_count(1)
+        close_tools()
         page.wait_for_function("Number(document.querySelector('#world-canvas').dataset.groundStuds) > 0")
         assert int(page.locator("#world-canvas").get_attribute("data-ground-studs")) <= 193 * 193
         assert page.evaluate("document.querySelector('canvas').getContext('webgl2') !== null")
         page.locator("#world-canvas").click()
+        open_tools()
         expect(page.locator(".selected-part h3")).to_be_visible()
+        close_tools()
         page.get_by_role("button", name="Fly", exact=True).click()
         canvas = page.locator("#world-canvas")
         canvas.focus()
@@ -175,7 +188,7 @@ def main():
         page.keyboard.up("ArrowUp")
         assert_horizontal_still(old_position)
 
-        # Space reaches a 12-unit ballistic peak and lands, even at zero speed.
+        # Space reaches a half-metre avatar-scale peak and lands at zero speed.
         floor = position()[2]
         page.evaluate("""floor => {
             const canvas = document.querySelector('#world-canvas');
@@ -186,11 +199,11 @@ def main():
             window.jumpObserver.observe(canvas, {attributes: true, attributeFilter: ['data-camera-position']});
         }""", floor)
         page.keyboard.down("Space")
-        page.wait_for_function("floor => JSON.parse(document.querySelector('#world-canvas').dataset.cameraPosition)[2] > floor + 11.5", arg=floor)
+        page.wait_for_function("floor => JSON.parse(document.querySelector('#world-canvas').dataset.cameraPosition)[2] > floor + 1.1", arg=floor)
         page.keyboard.up("Space")
         page.wait_for_function("floor => Math.abs(JSON.parse(document.querySelector('#world-canvas').dataset.cameraPosition)[2] - floor) < 1e-6", arg=floor)
         peak = page.evaluate("() => { window.jumpObserver.disconnect(); return window.jumpPeak; }")
-        assert 11.5 < peak - floor <= 12.0 + 1e-5, peak - floor
+        assert 1.1 < peak - floor <= 0.50 * 4.0 / 1.65 + 1e-5, peak - floor
         assert_horizontal_still(old_position)
 
         # On-screen controls share the same throttle and clear on release.
@@ -205,33 +218,35 @@ def main():
         assert float(canvas.get_attribute("data-navigation-speed")) == speed
 
         # Eye-height controls reflect the persisted navigation setting on re-entry.
+        open_tools()
         page.locator("#eye-height").fill("6")
+        close_tools()
         # Re-entering Fly always resets the cruise throttle.
         page.get_by_role("button", name="Fly", exact=True).click()
         expect(canvas).to_have_attribute("data-navigation-speed", "0")
         expect(page.get_by_role("button", name="Look up", exact=True)).to_be_visible()
         expect(page.get_by_role("button", name="Jump (Space)", exact=True)).to_be_hidden()
         page.get_by_role("button", name="Walk", exact=True).click()
+        open_tools()
         expect(page.locator("#eye-height")).to_have_value("6")
-        page.get_by_role("button", name="Fit construction", exact=True).click()
+        close_tools()
+        canvas.focus()
+        page.keyboard.press("f")
         expect(canvas).to_have_attribute("data-navigation", "orbit")
         page.screenshot(path=str(artifacts / "smoke-desktop.png"))
         assert_status_overlay_separation(page)
 
         # Full-screen keeps camera/navigation controls and supports both exits.
         viewport = page.locator("#world-viewport")
-        page.get_by_role("button", name="Enter full screen", exact=True).click()
+        page.get_by_role("button", name="Full screen", exact=True).click()
         expect(viewport).to_have_class(re.compile(r"is-fullscreen"))
         page.wait_for_function("() => document.fullscreenElement?.id === 'world-viewport'")
         assert page.evaluate("() => {const r=document.querySelector('#world-viewport').getBoundingClientRect();return r.x===0&&r.y===0&&Math.abs(r.width-innerWidth)<1&&Math.abs(r.height-innerHeight)<1;}")
         assert page.evaluate("""() => {
-            const nav=document.querySelector('.scene-heading .mobile-navigation').getBoundingClientRect();
-            const title=document.querySelector('.scene-heading h1').getBoundingClientRect();
-            const gps=document.querySelector('.camera-location').getBoundingClientRect();
-            const tools=document.querySelector('.view-tools').getBoundingClientRect();
-            const heading=document.querySelector('.scene-heading').getBoundingClientRect();
-            return nav.top>=title.bottom && nav.top>=gps.bottom && tools.left>=heading.right;
-        }"""),"Fullscreen controls must not cover the location/title or one another"
+            const nav=document.querySelector('.fullscreen-navigation').getBoundingClientRect();
+            const exit=document.querySelector('.fullscreen-toggle').getBoundingClientRect();
+            return nav.right<=exit.left || nav.bottom<=exit.top;
+        }"""),"Fullscreen movement and exit controls must not overlap"
         viewport.get_by_role("button", name="Walk", exact=True).click()
         expect(canvas).to_be_focused()
         expect(canvas).to_have_attribute("data-navigation", "walk")
@@ -239,7 +254,7 @@ def main():
         page.keyboard.down('ArrowRight')
         try:page.wait_for_function("old=>Math.abs(Number(document.querySelector('.north-pointer').dataset.angle)-old)>2",arg=angle)
         finally:page.keyboard.up('ArrowRight')
-        expect(page.locator('.canvas-focus-status')).to_be_visible()
+        expect(canvas).to_be_focused()
         assert_status_overlay_separation(page)
         assert canvas.evaluate("el=>{const s=getComputedStyle(el);return s.outlineStyle!=='auto' && parseFloat(s.outlineWidth)<=1}")
         assert_navigation_box_fits_buttons(page)
@@ -254,26 +269,29 @@ def main():
         # Browsers/embedded views that deny Fullscreen still get immersive CSS.
         page.evaluate("() => {window.originalFullscreen=Element.prototype.requestFullscreen;Element.prototype.requestFullscreen=()=>Promise.reject(new Error('Fullscreen denied by test'));}")
         try:
-            page.get_by_role("button", name="Enter full screen", exact=True).click()
+            page.get_by_role("button", name="Full screen", exact=True).click()
             expect(viewport).to_have_class(re.compile(r"is-fullscreen"))
             page.keyboard.press("Escape")
             expect(viewport).not_to_have_class(re.compile(r"is-fullscreen"))
         finally:
             page.evaluate("() => {Element.prototype.requestFullscreen=window.originalFullscreen;}")
-        page.get_by_role("button", name="Fit construction", exact=True).click()
+        canvas.focus()
+        page.keyboard.press("f")
 
         model = pathlib.Path(directory) / "single.ldr"
         model.write_text("0 Browser smoke construction\n1 4 0 0 0 1 0 0 0 1 0 0 0 1 3003.dat\n")
 
         def import_file(path, name):
-            page.get_by_role("button", name="＋ Import construction", exact=True).click()
+            open_tools()
+            tools.get_by_role("button", name="Import construction", exact=True).click()
             page.locator("#model-file").set_input_files(str(path))
             page.get_by_label("Construction name", exact=True).fill(name)
             page.get_by_role("button", name="Open in workspace", exact=True).click()
-            expect(page.locator("h1")).to_have_text(name, timeout=30000)
-            expect(page.locator(".snapshot-badge")).to_have_text("Working copy")
+            expect(canvas).to_have_attribute("data-world-name", name, timeout=30000)
+            expect(canvas).to_have_attribute("data-dirty", "true")
 
         import_file(model, "Browser smoke construction")
+        open_tools()
         page.locator(".group-button").click()
         page.get_by_label("New group name", exact=True).fill("Assembly")
         page.get_by_label("Piece IDs", exact=True).fill("1")
@@ -281,7 +299,7 @@ def main():
         expect(page.get_by_role("combobox", name="Selected group", exact=True)).to_have_value("1")
         page.get_by_role("button", name="Close groups dialog", exact=True).click()
         page.get_by_role("button", name="Validate & save snapshot", exact=True).click()
-        expect(page.locator(".snapshot-badge")).to_have_text("Validated snapshot", timeout=30000)
+        expect(canvas).to_have_attribute("data-dirty", "false", timeout=30000)
         page.get_by_role("button", name="▷ Run gravity", exact=True).click()
         expect(page.get_by_role("button", name="Ⅱ Pause", exact=True)).to_be_visible()
         page.wait_for_function("parseFloat(document.querySelector('.simulation-stats div:last-child dd').textContent) > 0.2")
@@ -293,26 +311,30 @@ def main():
         expect(page.locator(".solidity-result")).to_be_visible(timeout=30000)
         expect(page.locator(".solidity-result")).to_contain_text("Peak movement")
         page.get_by_role("button", name="Close solidity dialog", exact=True).click()
-        expect(page.locator(".snapshot-badge")).to_have_text("Validated snapshot")
+        expect(canvas).to_have_attribute("data-dirty", "false")
+        close_tools()
 
         count = page.locator(".world-item").count()
         overlap = pathlib.Path(directory) / "overlap.ldr"
         overlap.write_text("0 Invalid overlap\n" + "1 4 0 0 0 1 0 0 0 1 0 0 0 1 3003.dat\n" * 2)
         import_file(overlap, "Overlap must not publish")
+        open_tools()
         page.get_by_role("button", name="Validate & save snapshot", exact=True).click()
         expect(page.locator(".error-toast")).to_contain_text("overlap", timeout=30000)
         assert page.locator(".world-item").count() == count
+        close_tools()
 
         page.locator(".world-item").filter(has_text="Paris garden pavilion").click()
         expect(page.locator(".status-message")).to_contain_text("Construction loaded", timeout=30000)
-        page.get_by_role("button", name="Nearest construction", exact=True).click()
+        canvas.focus()
+        page.keyboard.press("n")
         expect(page.locator(".status-message")).to_contain_text("Nearest construction", timeout=30000)
         page.set_viewport_size({"width": 390, "height": 844})
         expect(page.locator("#world-canvas")).to_be_visible()
         assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
         page.screenshot(path=str(artifacts / "smoke-mobile.png"), full_page=True)
         assert_status_overlay_separation(page)
-        page.get_by_role('button',name='Enter full screen',exact=True).click()
+        page.get_by_role('button',name='Full screen',exact=True).click()
         assert_status_overlay_separation(page)
         page.set_viewport_size({'width':844,'height':390})
         assert_status_overlay_separation(page)
@@ -340,14 +362,14 @@ def main():
         assert published.status == 200, published.text()
         page.set_viewport_size({"width":1440,"height":950})
         page.goto(args.url + "/app?shared_world=" + head["id"])
-        expect(page.locator("h1")).to_have_text("Browser shared world",timeout=30000)
-        expect(page.locator(".snapshot-badge")).to_have_text("Shared world view")
+        expect(canvas).to_have_attribute("data-world-name","Browser shared world",timeout=30000)
+        expect(canvas).to_have_attribute("data-world-source","shared")
         expect(page.locator(".status-message")).to_contain_text("Shared-world region loaded",timeout=30000)
-        page.get_by_role("button", name="Enter full screen", exact=True).click()
+        page.get_by_role("button", name="Full screen", exact=True).click()
         expect(page.locator("#world-viewport")).to_have_class(re.compile(r"is-fullscreen"))
         page.keyboard.press("Escape")
-        expect(page.get_by_role("button", name="▷ Run gravity", exact=True)).to_have_count(0)
-        expect(page.get_by_role("link", name="Edit with MCP / API", exact=True)).to_have_attribute("href","/login#connect")
+        expect(page.get_by_role("button", name="▷ Run gravity", exact=True)).not_to_be_visible()
+        expect(page.get_by_role("button", name="Install MCP", exact=True)).to_be_visible()
         assert page.request.get(args.url + "/api/shared-worlds/" + head["id"],headers=auth).json()["revision"] == published.json()["accepted"]["revision"]
         page.screenshot(path=str(artifacts / "shared-world.png"))
         assert not errors, errors

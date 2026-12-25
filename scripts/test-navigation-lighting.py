@@ -86,7 +86,7 @@ with sync_playwright() as playwright:
               const matrix=proto.uniformMatrix4fv;
               proto.uniformMatrix4fv=function(location,transpose,value){const name=names.get(location);if(name==='shadow_matrix')window.__navigationLight[name]=Array.from(value);return matrix.call(this,location,transpose,value);};
             '''.replace('HOUR', str(hour)))
-            page.goto(args.url + '/app', wait_until='networkidle')
+            page.goto(args.url + '/app', wait_until='domcontentloaded')
             expect(page.locator('.status-message')).to_contain_text('Construction loaded', timeout=30000)
             canvas = page.locator('#world-canvas')
             expect(canvas).to_have_attribute('data-lighting', expected)

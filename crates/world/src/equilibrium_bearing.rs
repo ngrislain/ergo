@@ -385,6 +385,20 @@ fn verify_sparse_witness(
 ) -> Result<Certificate> {
     validate_problem_input(problem)?;
     let layout = Layout::of_input(problem);
+    check_sparse_reactions(&layout, reactions, compression)?;
+    let witness = SparseReactions {
+        columns: layout.columns,
+        reactions,
+    };
+    let verifier = WitnessVerifier::new(problem, workspace.verifier_state_mut())?;
+    verifier.verify(problem, &witness, &layout, None, workspace.verifier_state())
+}
+
+pub(super) fn check_sparse_reactions(
+    layout: &Layout,
+    reactions: &[(u32, f64)],
+    compression: bool,
+) -> Result<()> {
     let columns = if compression {
         layout.contact..layout.anchor
     } else {
@@ -399,12 +413,7 @@ fn verify_sparse_witness(
             }),
         "Sparse witness contains an invalid or duplicate reaction"
     );
-    let witness = SparseReactions {
-        columns: layout.columns,
-        reactions,
-    };
-    let verifier = WitnessVerifier::new(problem, workspace.verifier_state_mut())?;
-    verifier.verify(problem, &witness, &layout, None, workspace.verifier_state())
+    Ok(())
 }
 
 struct SparseReactions<'a> {

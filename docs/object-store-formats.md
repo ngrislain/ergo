@@ -122,8 +122,23 @@ all 256 hash bits, padded by two bits and split into 86 octants.
   `packed:true` means complete coverage for that cell in this accepted snapshot.
   Edit transactions maintain pages atomically, including colour-only edits and
   cross-cell replica changes. Page overflow or a projection update exceeding its
-  separate 64 MiB read-and-update budget disables the cell projection and removes its pages;
-  it does not impose a world-size limit or bypass canonical validation.
+   separate 64 MiB read-and-update budget disables the cell projection and removes its pages;
+   it does not impose a world-size limit or bypass canonical validation.
+- **`[3,4,0]` construction-index format marker:** `"ergo-assembly-index-2"`.
+  **`[3,4,1]+assembly-ID prefix`** holds `{assembly_summaries:{id:Summary}}`.
+  Each summary is `{id,name,piece_count,meshes,creation?,source_model?}`;
+  `meshes` holds part-to-CID mappings. A small directory is one object. Pages
+  split by the next identity octant when they exceed 128 rows or 512 KiB;
+  a single large summary can use the summary byte budget. Pagination uses full
+  assembly IDs. Simultaneous metadata updates to the same page can conflict.
+  The assembly rules and membership rows remain canonical.
+- **`[3,4,2]` construction occupancy marker:** `"ergo-assembly-cells-1"`.
+  **`[3,4,3]+cell-address`** holds one packed map of `{assembly CID: u32 replica
+  count}` for each occupied cell, with positive counts and a 4 MiB encoded
+  limit. Keys join to the construction directory at the same revision; they
+  have no independently retained payloads. Moves, adds and removals update only
+  cells with net count changes in their publication transaction. Names are
+  stored once in the construction directory.
 - **`[4]+assembly-ID` paged rules:** child `0` is
   **RulesHeader** `{id,name,meshes,paged:true,source_model?,creation?,piece_count?}`;
   creation is retained across edits and new headers store the exact current count.
@@ -204,16 +219,6 @@ their slot through a conditional tombstone. Maximum retained checkpoint envelope
 are 2 GiB/world. Conditional updates cannot roll back a newer saved step; a lost
 write acknowledgement is checked with a persisted read rather than memory proof.
 Failed/oversized/capacity-limited writes do not claim that unsaved work is durable.
-
-## `read-cache/metadata-cell128-v1/<world>/<00..15>.json`: catalogue cache
-
-Uncompressed UTF-8 JSON `{format:2,etag,revision,checksum,text}`. `text` is an encoded
-JSON response string, not a nested response object. Its SHA-256 checksum covers its
-UTF-8 bytes; both the envelope and decoded response must identify the expected
-accepted revision. Sixteen hash-selected slots are reused per world. Response text
-is at most 512 KiB and the stored envelope at most 1,052,672 bytes. These are
-discardable projections, never world-GC roots or publication input. Current
-authorization precedes reuse, including HTTP 304 responses.
 
 ## `catalog/part-library/…`: the part library
 

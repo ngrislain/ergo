@@ -60,6 +60,7 @@ pub struct Renderer {
     pub lod_counts: [usize; 4],
     pub navigation: Navigation,
     walker: Walker,
+    walk_gait: crate::navigation::WalkGait,
     capture_mode: bool,
     transparent_background: bool,
     origin: DVec3,
@@ -155,6 +156,7 @@ impl Renderer {
             lod_counts: [0; 4],
             navigation: Navigation::default(),
             walker: Walker::default(),
+            walk_gait: Default::default(),
             origin: DVec3::ZERO,
             dirty: true,
             draw_calls: 0,
@@ -273,9 +275,11 @@ impl Renderer {
         crate::scene::needs_residency(self.eye(), bounds, self.fog_distance)
     }
     fn camera(&self) -> Camera {
+        let [sway, bob] = self.walk_gait.offset();
+        let offset = DVec3::new(self.yaw.cos() * sway, bob, -self.yaw.sin() * sway);
         Camera::new(
-            self.eye(),
-            self.target,
+            self.eye() + offset,
+            self.target + offset,
             self.canvas.client_width() as f64,
             self.canvas.client_height() as f64,
             self.fov_degrees,
@@ -298,6 +302,7 @@ impl Renderer {
         }
         let delta = position - target;
         self.navigation.set_mode(NavigationMode::Orbit);
+        self.walk_gait = Default::default();
         self.target = target;
         self.distance = delta.length();
         self.yaw = delta.x.atan2(delta.z);
@@ -369,6 +374,7 @@ impl Renderer {
 
     pub fn fit(&mut self, bounds: Aabb) {
         self.navigation.set_mode(NavigationMode::Orbit);
+        self.walk_gait = Default::default();
         self.target = bounds.center();
         self.distance = bounds.size().length().max(8.0) * 1.35;
         self.pitch = 0.65;
@@ -445,6 +451,7 @@ impl Renderer {
         if !self.navigation.set_mode(mode) {
             return;
         }
+        self.walk_gait = Default::default();
         let mut eye = self.eye();
         if mode == NavigationMode::Orbit {
             let pivot = self
@@ -475,6 +482,7 @@ impl Renderer {
         self.dirty = true;
     }
     pub fn teleport(&mut self, position: DVec3) {
+        self.walk_gait = Default::default();
         if self.navigation.mode() == NavigationMode::Orbit {
             self.target = position + DVec3::Y * 5.0;
             self.distance = 100.0;
@@ -500,6 +508,8 @@ impl Renderer {
         &mut self,
         input: NavigationInput,
         dt: f64,
+        through_walls: bool,
+        animate_steps: bool,
         blocked: &dyn Fn(ergo_world::BlockCoord) -> bool,
     ) {
         if self.navigation.mode() == NavigationMode::Orbit {
@@ -517,11 +527,13 @@ impl Renderer {
             let mut direction = -self.backward();
             let length = (direction * DISPLAY_SCALE).length();
             direction /= length;
-            let scene = CollisionScene::new(&self.bricks, &self.tree, status.eye_height, blocked);
+            let scene = CollisionScene::new(&self.bricks, &self.tree, status.eye_height, blocked)
+                .through_walls(through_walls);
             eye = scene.fly_slide(eye, direction * status.speed * dt);
         } else {
             let direction = DVec3::new(-self.yaw.sin(), 0.0, -self.yaw.cos()) * input.vertical;
-            let scene = CollisionScene::new(&self.bricks, &self.tree, status.eye_height, blocked);
+            let scene = CollisionScene::new(&self.bricks, &self.tree, status.eye_height, blocked)
+                .through_walls(through_walls);
             let feet = self.walker.advance(
                 &scene,
                 eye - DVec3::Y * status.eye_height,
@@ -530,6 +542,19 @@ impl Renderer {
                 input.jump,
             );
             eye = feet + DVec3::Y * status.eye_height;
+            let previous = self.walk_gait.offset();
+            if animate_steps {
+                let travel = eye - original;
+                let distance = if scene.grounded(feet) {
+                    travel.x.hypot(travel.z)
+                } else {
+                    0.0
+                };
+                self.walk_gait.advance(distance, dt);
+            } else {
+                self.walk_gait = Default::default();
+            }
+            self.dirty |= self.walk_gait.offset() != previous;
         }
         eye = eye.clamp(
             DVec3::splat(-ergo_world::MAX_WORLD_COORD),

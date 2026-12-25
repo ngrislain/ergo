@@ -220,7 +220,12 @@ def main():
         assert "bridge.discovery.ready" in diagnostics
         assert "tool.start name=get_build_feedback" in diagnostics
         assert "wasm.job.dispatched tool=place_brick" in diagnostics
-        assert "wasm.update.finish" in diagnostics
+        # The browser hands off the proposal before the native worker starts saving it.
+        placements = [call.partition("tool.finish name=place_brick")[0]
+                      for call in diagnostics.split("tool.start name=place_brick\n")[1:]]
+        placement = next(call for call in placements if "wasm.update.finish" in call)
+        assert (placement.index("wasm.job.result tool_error=false")
+                < placement.index("wasm.update.start") < placement.index("wasm.update.finish"))
         assert "bridge.exit ok=true" in diagnostics
         assert "A minifigure-scale house" not in diagnostics
         assert "tool.start" not in stderr
